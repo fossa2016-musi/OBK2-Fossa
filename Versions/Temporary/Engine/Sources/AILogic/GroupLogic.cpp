@@ -8,6 +8,7 @@
 #include "GridCreation.h"
 #include "GroupLogic.h"
 #include "NewUpdater.h"
+#include "PlayerCommandGroup.h"
 #include "ScanLimiter.h"
 #include "Shell.h"
 #include "Soldier.h"
@@ -98,6 +99,23 @@ void CGroupLogic::DelUnitFromSpecialGroup( CCommonUnit *pUnit )
 	}
 }
 
+void CGroupLogic::DetachTransferredUnit( CCommonUnit *pUnit )
+{
+	// Formations also belong to command groups. Remove the entire donated component before
+	// recursive owner changes, including ambush restoration that could regroup it with the donor.
+	const int nGroup = pUnit->GetNGroup();
+	if ( nGroup > 0 )
+	{
+		DelUnitFromGroup( pUnit );
+		if ( BeginGroup( nGroup ) == EndGroup() )
+		{
+			UnregisterGroup( nGroup );
+		}
+	}
+	DelUnitFromSpecialGroup( pUnit );
+	ambushUnits.erase( pUnit->GetUniqueId() );
+}
+
 void CGroupLogic::DelGroup( const int nGroup )
 {
 	// известить юнитов
@@ -109,14 +127,14 @@ void CGroupLogic::DelGroup( const int nGroup )
 	groupUnits.DelQueue( nGroup );
 }
 
-uint16_t CGroupLogic::GetGroupNumberByID( const uint16_t wID )
+uint16_t CGroupLogic::GetGroupNumberByID( const uint16_t wID, const uint8_t cOwner )
 {
-	return ( ( wID << 4 ) | uint8_t( theDipl.GetMyNumber() ) ) << 1;
+	return ( ( wID << 4 ) | cOwner ) << 1;
 }
 
-uint16_t CGroupLogic::GetSpecialGroupNumberByID( const uint16_t wID )
+uint16_t CGroupLogic::GetSpecialGroupNumberByID( const uint16_t wID, const uint8_t cOwner )
 {
-	return ( ( ( wID << 4 ) | uint8_t( theDipl.GetMyNumber() ) ) << 1 ) | 1;
+	return ( ( ( wID << 4 ) | cOwner ) << 1 ) | 1;
 }
 
 uint16_t CGroupLogic::GetIdByGroupNumber( const uint16_t wGroup )
@@ -211,26 +229,55 @@ void CGroupLogic::RegisterGroup( CObjectBase **pUnitsBuffer, const int nLen, con
 	}
 }
 
-void CGroupLogic::RegisterGroup( const std::vector<int> &vIDs, const uint16_t wGroup )
+void CGroupLogic::RegisterGroup( const std::vector<int> &vIDs, const uint16_t wGroup, bool bPlayerCommand )
 {
-	typedef CObjectBase *LPObjectBase;
-	LPObjectBase *objects = new LPObjectBase[vIDs.size()];
-	// for planes calculate group shift
-
-	CVec2 vPos = VNULL2;
-	int nAvia = 0;
-	for ( int i = 0; i < vIDs.size(); ++i )
+	std::vector<CObjectBase *> objects;
+	if ( bPlayerCommand )
 	{
-		objects[i] = (CObjectBase *)CLinkObject::GetObjectByUniqueIdSafe( vIDs[i] );
+		const auto resolve = []( int nID )
+		{ return dynamic_cast<CCommonUnit *>( CLinkObject::GetObjectByUniqueIdSafe( nID ) ); };
+		const std::vector<CCommonUnit *> playerUnits = ResolvePlayerCommandGroup<CCommonUnit>( vIDs, wGroup, resolve );
+		objects.assign( playerUnits.begin(), playerUnits.end() );
+	}
+	else
+	{
+		for ( int nID : vIDs )
+		{
+			objects.push_back( CLinkObject::GetObjectByUniqueIdSafe( nID ) );
+		}
 	}
 
-	RegisterGroup( objects, vIDs.size(), wGroup );
-	delete[] objects;
+	RegisterGroup( objects.data(), objects.size(), wGroup );
 }
 
 const uint16_t CGroupLogic::GenerateGroupNumber()
 {
-	return GetGroupNumberByID( groupIds.Get() );
+	return GetGroupNumberByID( groupIds.Get(), uint8_t( theDipl.GetMyNumber() ) );
+}
+
+const uint16_t CGroupLogic::GenerateSimulationGroupNumber( const bool bSpecial )
+{
+	// The id has 11 bits, so the counter wraps after 2047. Nearly every group made here
+	// is unregistered by the call that made it, but a special group lives on, so a
+	// number still registered is skipped rather than reused. registeredGroups is the
+	// same on every client, so the skipping is too. Id 0 is never used: with this owner
+	// the number would not be 0, but 0 is "no group" for a unit and a nonzero id keeps
+	// any such confusion out.
+	const int nIDs = 2047;
+	uint16_t wGroup = 0;
+	for ( int nTry = 0; nTry < nIDs; ++nTry )
+	{
+		nLastSimulationGroupID = nLastSimulationGroupID % nIDs + 1;
+		const uint16_t wID = uint16_t( nLastSimulationGroupID );
+		wGroup = bSpecial ? GetSpecialGroupNumberByID( wID, SIMULATION_GROUP_OWNER )
+		                  : GetGroupNumberByID( wID, SIMULATION_GROUP_OWNER );
+		if ( registeredGroups.find( wGroup ) == registeredGroups.end() )
+		{
+			return wGroup;
+		}
+	}
+	NI_ASSERT( false, "Every simulation group number is registered" );
+	return wGroup;
 }
 
 void CGroupLogic::UnregisterSpecialGroup( const uint16_t wSpecialGroup )
@@ -313,8 +360,8 @@ void CGroupLogic::DivideBySubGroups( const SAIUnitCmd &command, const int nGroup
 		fMaxY = (std::max)( fMaxY, center.y );
 	}
 
-	int numRows = ceil( ( fMaxX - fMinX ) / SConsts::GROUP_DISTANCE );
-	int numColumns = ceil( ( fMaxY - fMinY ) / SConsts::GROUP_DISTANCE );
+	int numRows = std::ceil( ( fMaxX - fMinX ) / SConsts::GROUP_DISTANCE );
+	int numColumns = std::ceil( ( fMaxY - fMinY ) / SConsts::GROUP_DISTANCE );
 	numRows = (std::max)( numRows, 1 );
 	numColumns = (std::max)( numColumns, 1 );
 	std::vector<CVec2> centers( numRows * numColumns );
@@ -361,7 +408,7 @@ void CGroupLogic::CreateSpecialGroup( const uint16_t wGroup )
 {
 	if ( wGroup != 0 )
 	{
-		const uint16_t wSpecialGroup = GetSpecialGroupNumberByID( groupIds.Get() );
+		const uint16_t wSpecialGroup = GenerateSimulationGroupNumber( true );
 		registeredGroups.insert( wSpecialGroup );
 
 		if ( wSpecialGroup >= groupUnits.GetQueuesNum() )
@@ -378,9 +425,9 @@ void CGroupLogic::CreateSpecialGroup( const uint16_t wGroup )
 			{
 				CFormation *pForm = checked_cast<CFormation *>( pUnit );
 				int nSold = pForm->Size();
-				for ( int i = 0; i < nSold; ++i )
+				for ( int nSoldier = 0; nSoldier < nSold; ++nSoldier )
 				{
-					CSoldier *pSold = ( *pForm )[i];
+					CSoldier *pSold = ( *pForm )[nSoldier];
 
 					DelUnitFromSpecialGroup( pSold );
 
@@ -440,7 +487,7 @@ void CGroupLogic::SetToAmbush( CAmbushGroups::iterator &iter )
 		oldUnitsGroups.push_back( std::pair<CCommonUnit *, int>( pUnit, pUnit->GetNGroup() ) );
 	}
 
-	const int nGroup = GetSpecialGroupNumberByID( groupIds.Get() );
+	const int nGroup = GenerateSimulationGroupNumber( true );
 	Singleton<IAILogic>()->RegisterGroup( objects, nGroup );
 
 	SAIUnitCmd command( ACTION_COMMAND_AMBUSH );

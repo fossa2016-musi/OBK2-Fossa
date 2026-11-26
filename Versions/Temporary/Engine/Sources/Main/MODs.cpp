@@ -83,10 +83,13 @@ void AttachMODInternal( const NFile::CFilePath &szBaseResourcePath,
 		pMainFileCreator = NVFS::CreateWinFileCreator( szBaseResourcePath );
 	}
 	//
+	// The game writes no data while it runs, so it can remember which directories have
+	// no loose files; the editor creates them as it goes and has to keep asking.
+	const bool bRememberMissingDirectories = eMode == NDb::DATABASE_MODE_GAME;
 	std::vector<CObj<NVFS::IVFS>> vfses = pMainVFS->GetVFSList();
 	if ( vfses.empty() )
 	{
-		vfses.push_back( NVFS::CreateWinVFS( szBaseResourcePath ) );
+		vfses.push_back( NVFS::CreateWinVFS( szBaseResourcePath, bRememberMissingDirectories ) );
 	}
 	// remove all VFSes but one (base storage VFS)
 	while ( vfses.size() > 1 )
@@ -97,7 +100,7 @@ void AttachMODInternal( const NFile::CFilePath &szBaseResourcePath,
 	if ( !szMODPath.empty() && szMODPath != szBaseResourcePath )
 	{
 		pMainFileCreator = NVFS::CreateWinFileCreator( szMODPath );
-		vfses.push_back( NVFS::CreateWinVFS( szMODPath ) );
+		vfses.push_back( NVFS::CreateWinVFS( szMODPath, bRememberMissingDirectories ) );
 	}
 	else if ( szMODPath.empty() )
 	{
@@ -199,7 +202,12 @@ NFile::CFilePath GetAbsolutePath( const NFile::CFilePath &path )
 	{
 		return path;
 	}
-	const std::string szMODsBaseDir = NMainLoop::GetBaseDir() + "Mods\\";
+	// The same expression GetAllMODs and ReadMODInfo build, rather than a fourth
+	// spelling of it. "Mods\\" was wrong twice off Windows: the backslash is an
+	// ordinary character in a POSIX file name, so it never separated anything,
+	// and the directory is DIR_MODS, "MODs", which a case sensitive filesystem
+	// does not match against "Mods".
+	const std::string szMODsBaseDir = NFile::JoinPath( NMainLoop::GetBaseDir(), NFile::DIR_MODS ) + NFile::PATH_SEPARATOR;
 	NFile::CFilePath pathAbsolute;
 	MakeFullPath( &pathAbsolute, path, szMODsBaseDir );
 	NormalizePath( &pathAbsolute, pathAbsolute );

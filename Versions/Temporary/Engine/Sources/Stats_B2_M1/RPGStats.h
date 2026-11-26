@@ -804,6 +804,12 @@ namespace NDb
 			float fRelaxTime;
 			CDBPtr< SProjectile > pvisProjectile;
 			CDBPtr< SMissleParams > pMissleParams;
+			float fAABBCrackBase;
+			float fAABBCrackRandom;
+			float fCoverCrackBase;
+			float fCoverCrackRandom;
+			float fAreaCrackingBase;
+			float fAreaCrackingRandom;
 
 			#include "include_WeaponRPGStats_Shell.h"
 
@@ -825,7 +831,13 @@ namespace NDb
 				etrajectory( TRAJECTORY_LINE ),
 				fBrokeTrackProbability( 0.0f ),
 				fFireRate( 0.0f ),
-				fRelaxTime( 0.0f )
+				fRelaxTime( 0.0f ),
+				fAABBCrackBase( 0.0000f ),
+				fAABBCrackRandom( 0.0000f ),
+				fCoverCrackBase( 0.0000f ),
+				fCoverCrackRandom( 0.0000f ),
+				fAreaCrackingBase( 0.5000f ),
+				fAreaCrackingRandom( 0.5000f )
 			{ }
 			//
 			void ReportMetaInfo( const std::string &szAddName, uint8_t *pThis ) const;
@@ -2090,6 +2102,13 @@ namespace NDb
 		float fUninstallRotate;
 		CDBPtr< SArmorPattern > pArmorPattern;
 		float fExpPrice;
+		float fAABBStrengthMin;
+		float fAABBStrengthMax;
+		float fCoverStrengthMin;
+		float fCoverStrengthMax;
+		float fSpyDiscoveryRange;
+		float fAreaDmgResistanceMin;
+		float fAreaDmgResistanceMax;
 
 		#include "include_UnitBaseRPGStats.h"
 
@@ -2117,7 +2136,14 @@ namespace NDb
 			fSmallAABBCoeff( 0.0f ),
 			fUninstallTransport( 0.0f ),
 			fUninstallRotate( 0.0f ),
-			fExpPrice( 1 )
+			fExpPrice( 1 ),
+			fAABBStrengthMin( 1.0000f ),
+			fAABBStrengthMax( 1.0000f ),
+			fCoverStrengthMin( 1.0000f ),
+			fCoverStrengthMax( 1.0000f ),
+			fSpyDiscoveryRange( -1.0000f ),
+			fAreaDmgResistanceMin( 0.0000f ),
+			fAreaDmgResistanceMax( 1.0000f )
 		{ }
 		//
 		void ReportMetaInfo() const;
@@ -2379,6 +2405,30 @@ namespace NDb
 	};
 	struct SAmphibianStats;
 
+	struct STATS_B2_M1_EXPORT SSpecialSight
+	{
+	private:
+		mutable uint32_t __dwCheckSum;
+	public:
+		float fAngleStartRad;
+		float fAngleEndRad;
+		float fSightRange;
+		std::string szPlatformName;
+
+		SSpecialSight() :
+			__dwCheckSum( 0 ),
+			fAngleStartRad( 0.0000f ),
+			fAngleEndRad( 0.0000f ),
+			fSightRange( 0.0000f )
+		{ }
+		//
+		void ReportMetaInfo( const std::string &szAddName, uint8_t *pThis ) const;
+		//
+		int operator&( IBinSaver &saver );
+		int operator&( IXmlSaver &saver );
+		uint32_t CalcCheckSum() const;
+	};
+
 	struct STATS_B2_M1_EXPORT SExtendedStats : public CResource
 	{
 		OBJECT_BASIC_METHODS( SExtendedStats )
@@ -2389,11 +2439,18 @@ namespace NDb
 	public:
 		bool bForwardTowed;
 		float fVerticalOffsetAngleRad;
+		std::vector< SSpecialSight > specialSightsArray;
+		bool bAggressiveAttacker;
+		std::string szBinocularsPlatform;
+		bool bBlockLooseAirAttacks;
 
 		SExtendedStats() :
 			__dwCheckSum( 0 ),
 			bForwardTowed( false ),
-			fVerticalOffsetAngleRad( 0.0000f )
+			fVerticalOffsetAngleRad( 0.0000f ),
+			bAggressiveAttacker( false ),
+			szBinocularsPlatform( "" ),
+			bBlockLooseAirAttacks( false )
 		{ }
 		//
 		int GetTypeID() const override { return typeID; }

@@ -8,6 +8,8 @@ set(SOURCES
     LANClient.cpp
     LinksManager.cpp
     PlayGameProcessor.cpp
+    PeerSessions.cpp
+    PeerPaths.cpp
     ServerClient.cpp
     StdAfx.cpp
 )

@@ -55,6 +55,11 @@ typedef struct lua_State lua_State;
 
 typedef int (*lua_CFunction) (lua_State *L);
 
+// A native predicate may retain its call and retry on the next simulation segment.
+// It must leave its arguments unchanged and perform no work that a retry would repeat.
+// The VM keeps the ordinary stack/PC/sleep state, so suspended calls remain saveable.
+constexpr int LUA_RETRY_NEXT_SEGMENT = -2;
+
 /*
 ** types returned by `lua_type'
 */
@@ -143,7 +148,7 @@ void  lua_newtable (lua_State *L);
 */
 void  lua_setglobal (lua_State *L, const char *name);
 void  lua_settable (lua_State *L, int index);
-void  lua_rawset (lua_State *L, int index);
+SCRIPT_EXPORT void  lua_rawset (lua_State *L, int index);
 void  lua_rawseti (lua_State *L, int index, int n);
 void  lua_setglobals (lua_State *L);
 void  lua_settagmethod (lua_State *L, int tag, const char *event);

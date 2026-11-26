@@ -2,7 +2,11 @@
 
 #include "Connection.h"
 #include "ConnectionEffort.h"
+#include "ConnectionEffortInternal.h"
+#include "ConnectionInternal.h"
 #include "ConnectServerProcessor.h"
+#include "Net/NetLowest.h"
+#include "PeerPathProbePacket.h"
 #include "PlayGameProcessor.h"
 #include "port/time.h"
 #include "Server_Client_Common/CommonPackets.h"
@@ -18,6 +22,10 @@
 
 static const uint32_t dwWaitingPacketTimeout = 300000;
 const int CONNECTION_TIMEOUT = 20;
+// Registration (20s), discovery (1s), two direct attempts (30s), and relay
+// confirmation (15s) each need their budget even on an unreachable direct path.
+static const uint32_t JOIN_TIMEOUT = 70000;
+static const uint32_t ROUTE_CONFIRM_TIMEOUT = 15000;
 
 CPlayGameProcessor::CPlayGameProcessor(
 		CNet *_pNet, const char *pszServerIP, const int _nNetGameVersion, const int _nServerPort, const int _nTimeOut )
@@ -91,10 +99,18 @@ bool CPlayGameProcessor::ProcessAnswerConnectGame( CAnswerConnectGame *pPacket )
 */
 	for ( std::list<int>::iterator iter = pPacket->clients.begin(); iter != pPacket->clients.end(); ++iter )
 	{
-		CPtr<CConnectionEffort> pEffort = NEffortsFactory::CreateFirstClientEffort( nMyServerID, *iter, pNet, nTimeOut );
-		CreateConnectionEffort( pEffort, *iter );
+		joiningPeers.insert( *iter );
+		static uint32_t nextSetupID = GetCurrentTimeMilliseconds();
+		SPeerSetup &setup = peerSetups[*iter];
+		setup.bInitiator = true;
+		setup.nSetupID = ++nextSetupID;
+		setup.dwStartTime = GetCurrentTimeMilliseconds();
+		setup.pClientEffort = new CSimpleClientEffort(
+				nMyServerID, *iter, pNet, szServerIP, nServerPort, nNetGameVersion, nTimeOut, nOurGameID, setup.nSetupID );
+		CreateConnectionEffort( setup.pClientEffort, *iter );
 	}
 	//	}
+	dwJoinStartTime = GetCurrentTimeMilliseconds();
 
 	return true;
 }
@@ -109,9 +125,34 @@ bool CPlayGameProcessor::ProcessConnectGameFailed( CConnectGameFailed *pPacket )
 
 bool CPlayGameProcessor::ProcessClientWantToConnect( CClientWantToConnect *pPacket )
 {
-	CPtr<CConnectionEffort> pEffort = NEffortsFactory::CreateFirstServerEffort(
-			nMyServerID, pPacket->nWantedClient, pPacket->szIP, pPacket->nPort, pNet, pAcceptGamersNet );
-	CreateConnectionEffort( pEffort, pPacket->nWantedClient );
+	const int nClientID = pPacket->nWantedClient;
+	if ( pPacket->nClientID != 0 || connections.count( nClientID ) || peerSessions.count( nClientID ) ||
+	     joiningPeers.count( nClientID ) )
+	{
+		return true;
+	}
+	// A player can cancel before its old tentative setup subscribed to departure. The lobby orders the
+	// new introduction after that player's old setup controls, even when the persistent client ID is reused.
+	connectionEfforts.erase( nClientID );
+	SPeerSetup &setup = peerSetups.insert_or_assign( nClientID, SPeerSetup() ).first->second;
+	setup.szIP = pPacket->szIP;
+	setup.nPort = pPacket->nPort;
+	setup.dwStartTime = GetCurrentTimeMilliseconds();
+
+	// Use the existing server-forwarded packet format for setup only. The peer
+	// needs the bound local endpoint before login, not after the UDP handshake.
+	NNet::CNodeAddressSet localAddresses;
+	if ( pLinksManager && pLinksManager->GetSelfAddress( &localAddresses ) )
+	{
+		NNet::CNodeAddress address;
+		for ( int i = 0; localAddresses.GetAddress( i, &address ); ++i )
+		{
+			pNet->SendPacket( new CDirectPacketToClient(
+					0,
+					pPacket->nWantedClient,
+					new CClientGameConnectInfo( 0, address.GetIP(), address.GetPort(), nMyServerID ) ) );
+		}
+	}
 
 	return true;
 }
@@ -139,62 +180,150 @@ void CPlayGameProcessor::ProcessConnectServerProcessor()
 	}
 }
 
-void CPlayGameProcessor::ProcessAcceptingGamersPackets()
+void CPlayGameProcessor::DispatchAcceptingGamersPackets()
 {
-	if ( pAcceptGamersNet )
+	while ( pAcceptGamersNet )
 	{
-		while ( CPtr<CNetPacket> pPacket = pAcceptGamersNet->ReceivePacket() )
+		CPtr<CNetPacket> pPacket = pAcceptGamersNet->ReceivePacket();
+		if ( !pPacket )
 		{
-			GetNetLogger()->Log( "client", fmt::format( "receive acceptgamers net {}", GetPacketInfo( pPacket ) ) );
-			// wait for pAcceptGamersNet packet processed
-			bool bProcessed = ProcessPacket( pPacket );
+			break;
+		}
+		GetNetLogger()->Log( "client", fmt::format( "receive acceptgamers net {}", GetPacketInfo( pPacket ) ) );
+		// Only the registration server uses ID zero. Accepted peers have their
+		// own physical IDs and cannot dispatch lobby events during a departure drain.
+		bool bProcessed = pPacket->nClientID == 0 && ProcessPacket( pPacket );
+		if ( !bProcessed && pConnectServerProcessor )
+		{
+			bProcessed = pConnectServerProcessor->ProcessPacket( pPacket );
+		}
 
-			if ( pConnectServerProcessor )
+		for ( const auto &entry : connectionEfforts )
+		{
+			if ( bProcessed )
 			{
-				bProcessed = pConnectServerProcessor->ProcessPacket( pPacket );
+				break;
 			}
+			bProcessed = entry.second->ProcessPacket( pPacket );
+		}
 
-			TConnectionEfforts::iterator eff_iter = connectionEfforts.begin();
-			while ( !bProcessed && eff_iter != connectionEfforts.end() )
+		if ( !bProcessed )
+		{
+			for ( const auto &connection : GetConnections() )
 			{
-				CConnectionEffort *pEffort = eff_iter->second;
-				bProcessed = pEffort->ProcessPacket( pPacket );
-				++eff_iter;
-			}
-
-			TConnections::iterator conn_iter = connections.begin();
-			while ( !bProcessed && conn_iter != connections.end() )
-			{
-				IConnection *pConnection = conn_iter->second;
-				if ( pConnection->GetNet() == pAcceptGamersNet )
+				if ( connection->GetNet() == pAcceptGamersNet && connection->ProcessPacketFromPlayersNet( pPacket ) )
 				{
-					if ( pConnection->ProcessPacketFromPlayersNet( pPacket ) )
-					{
-						bProcessed = true;
-					}
+					bProcessed = true;
+					break;
 				}
-				++conn_iter;
-			}
-
-			// some new client, we didn't start accepting packets from him yet
-			if ( !bProcessed && pPacket->nClientID != 0 )
-			{
-				waitingPackets.push_back( SWaitingPacket( pPacket, GetCurrentTimeMilliseconds() ) );
 			}
 		}
-	}
-
-	for ( TConnections::iterator iter = connections.begin(); iter != connections.end(); ++iter )
-	{
-		DrainConnectionPackets( iter->second );
+		// Identity and the first game packet can arrive before a connection is installed.
+		if ( !bProcessed && pPacket->nClientID != 0 )
+		{
+			waitingPackets.emplace_back( pPacket, GetCurrentTimeMilliseconds() );
+		}
 	}
 }
 
-void CPlayGameProcessor::DrainConnectionPackets( IConnection *pConnection )
+void CPlayGameProcessor::DrainDepartingConnections( int nClientID )
 {
+	// The lobby can report departure before this frame's shared UDP receive pass.
+	// Route already received frames to their owners while the peer IDs still exist.
+	DispatchAcceptingGamersPackets();
+	for ( const auto &connection : GetConnections( nClientID ) )
+	{
+		DrainConnectionPackets( connection, true );
+	}
+}
+
+void CPlayGameProcessor::DrainConnectionPackets( IConnection *pConnection, bool bServerConfirmed )
+{
+	if ( bServerConfirmed )
+	{
+		// Departure can overtake route confirmation. Deliver the already received
+		// session prefix before the ordered server removal, including during recovery.
+		for ( auto &entry : peerSetups )
+		{
+			if ( entry.second.pConnection.GetPtr() == pConnection ||
+			     ( !entry.second.pConnection && connections.count( entry.first ) &&
+			       connections.at( entry.first ).GetPtr() == pConnection ) )
+			{
+				for ( const auto &packet : entry.second.packets )
+				{
+					ReceiveSessionPacket( packet );
+				}
+				entry.second.packets.clear();
+			}
+		}
+	}
 	while ( CPtr<CNetPacket> pPacket = pConnection->GetPacket() )
 	{
-		PushPacket( pPacket );
+		if ( CGameClientRemoved *pRemoved = dynamic_cast<CGameClientRemoved *>( pPacket.GetPtr() ) )
+		{
+			if ( peerSessions.find( pRemoved->nClientID ) != peerSessions.end() && !bServerConfirmed )
+			{
+				const auto pending = peerSetups.find( pRemoved->nClientID );
+				if ( pending != peerSetups.end() && pending->second.pConnection.GetPtr() == pConnection )
+				{
+					pending->second.bTested = false;
+					continue;
+				}
+				SPeerSession &session = peerSessions.at( pRemoved->nClientID );
+				if ( session.pStandby.GetPtr() == pConnection )
+				{
+					session.bStandbyReady = false;
+				}
+				else if ( pConnection->GetRoute() == EPeerConnectionRoute::Direct )
+				{
+					failedDirectPeers.insert( pRemoved->nClientID );
+				}
+				continue;
+			}
+			const auto setup = peerSetups.find( pRemoved->nClientID );
+			if ( setup != peerSetups.end() )
+			{
+				setup->second.bTested = false;
+				continue;
+			}
+			// LOGOUT on a direct channel can overtake the final command prefix
+			// and self-departure relayed through the lobby. Subscribe to the same
+			// server stream instead of choosing a fallback cutoff prematurely.
+			if ( !bServerConfirmed && pendingServerRemovals.insert( pRemoved->nClientID ).second )
+			{
+				pNet->SendPacket( new CThroughServerConnectionPacket( 0, pRemoved->nClientID, nOurGameID ) );
+			}
+			continue;
+		}
+		if ( dynamic_cast<CNewGameClient *>( pPacket.GetPtr() ) )
+		{
+			const auto session = peerSessions.find( pPacket->nClientID );
+			if ( session != peerSessions.end() && session->second.pStandby.GetPtr() == pConnection )
+			{
+				session->second.bStandbyReady = true;
+			}
+			const auto setup = peerSetups.find( pPacket->nClientID );
+			// A standby can finish its relay test while the next direct candidate still has no connection.
+			if ( setup != peerSetups.end() && setup->second.pConnection.GetPtr() == pConnection )
+			{
+				setup->second.bTested = true;
+				continue;
+			}
+			if ( session != peerSessions.end() )
+			{
+				continue;
+			}
+			joiningPeers.erase( pPacket->nClientID );
+		}
+		const auto setup = peerSetups.find( pPacket->nClientID );
+		if ( setup != peerSetups.end() && !bServerConfirmed &&
+		     ( ( !setup->second.pConnection && !peerSessions.count( pPacket->nClientID ) ) ||
+		       setup->second.pConnection.GetPtr() == pConnection ) )
+		{
+			setup->second.packets.push_back( pPacket );
+			continue;
+		}
+		ReceiveSessionPacket( pPacket );
 	}
 }
 
@@ -224,7 +353,34 @@ void CPlayGameProcessor::ProcessEfforts()
 		const int nClientServerID = pEffort->GetClientServerID();
 		connectionEfforts.erase( nClientServerID );
 
-		connections[nClientServerID] = pEffort->CreateConnection();
+		CPtr<IConnection> pConnection = pEffort->CreateConnection();
+		const auto setup = peerSetups.find( nClientServerID );
+		if ( setup != peerSetups.end() )
+		{
+			setup->second.pConnection = pConnection;
+		}
+		else
+		{
+			connections[nClientServerID] = pConnection;
+		}
+
+		// The identity and the first game packets can arrive in one receive batch.
+		// Replay buffered packets in order as soon as the accepting connection exists.
+		if ( pConnection->GetNet() == pAcceptGamersNet )
+		{
+			for ( auto packet = waitingPackets.begin(); packet != waitingPackets.end(); )
+			{
+				if ( pConnection->ProcessPacketFromPlayersNet( packet->pPacket ) )
+				{
+					packet = waitingPackets.erase( packet );
+				}
+				else
+				{
+					++packet;
+				}
+			}
+			DrainConnectionPackets( pConnection );
+		}
 	}
 
 	for ( std::list<CPtr<CConnectionEffort>>::iterator iter = failed.begin(); iter != failed.end(); ++iter )
@@ -235,8 +391,22 @@ void CPlayGameProcessor::ProcessEfforts()
 		// the client as removed when there is no next effort to try.
 		const int nClientServerID = pEffort->GetClientServerID();
 		connectionEfforts.erase( nClientServerID );
+		if ( peerSetups.find( nClientServerID ) != peerSetups.end() )
+		{
+			// Retry/fallback belongs to the initiating setup state machine.
+			continue;
+		}
 
 		CPtr<CConnectionEffort> pNextEffort = pEffort->CreateNextEffort( nOurGameID );
+		if ( !pNextEffort && joiningPeers.find( nClientServerID ) != joiningPeers.end() )
+		{
+			// A failed join is not a departure of an already assigned player.
+			// Release the server room and send the UI's actual failure event.
+			pNet->SendPacket( new CLeaveGamePacket( 0, nOurGameID ) );
+			Clear();
+			PushPacket( new CConnectGameFailed() );
+			return;
+		}
 		CreateConnectionEffort( pNextEffort, nClientServerID );
 	}
 }
@@ -244,9 +414,22 @@ void CPlayGameProcessor::ProcessEfforts()
 bool CPlayGameProcessor::Segment()
 {
 	ProcessConnectServerProcessor();
-	ProcessAcceptingGamersPackets();
+	DispatchAcceptingGamersPackets();
+	for ( const auto &connection : GetConnections() )
+	{
+		DrainConnectionPackets( connection );
+	}
 
 	ProcessEfforts();
+	ProcessPeerSetups();
+	ProcessPeerSessions();
+	if ( !joiningPeers.empty() && GetCurrentTimeMilliseconds() - dwJoinStartTime > JOIN_TIMEOUT )
+	{
+		// Also bound the final connection-test exchange, after identity succeeds.
+		pNet->SendPacket( new CLeaveGamePacket( 0, nOurGameID ) );
+		Clear();
+		PushPacket( new CConnectGameFailed() );
+	}
 
 	uint32_t dwCurTime = GetCurrentTimeMilliseconds();
 	std::list<SWaitingPacket>::iterator iter = waitingPackets.begin();
@@ -279,6 +462,312 @@ bool CPlayGameProcessor::Segment()
 	}
 
 	return true;
+}
+
+void CPlayGameProcessor::SendPeerSetup( int nClientID, CPeerSetupPacket::EAction action )
+{
+	const SPeerSetup &setup = peerSetups.at( nClientID );
+	CPtr<CPeerSetupPacket> packet = new CPeerSetupPacket( nOurGameID, setup.nSetupID, setup.nAttempt, action );
+	packet->bRecovery = setup.bRecovery;
+	pNet->SendPacket( new CDirectPacketToClient( 0, nClientID, packet ) );
+}
+
+void CPlayGameProcessor::SelectRelay( int nClientID )
+{
+	SPeerSetup &setup = peerSetups.at( nClientID );
+	setup.route = EPeerConnectionRoute::Relay;
+	setup.bTested = false;
+	setup.bConfirmed = false;
+	setup.packets.clear();
+	setup.dwStartTime = GetCurrentTimeMilliseconds();
+	connectionEfforts.erase( nClientID );
+	setup.pConnection = nullptr;
+	// Retain the registered socket/effort so direct can be probed and restored.
+	if ( connections.count( nClientID ) && connections.at( nClientID )->GetRoute() == EPeerConnectionRoute::Relay )
+	{
+		setup.pConnection = connections.at( nClientID );
+		setup.bTested = true;
+	}
+	else if ( peerSessions.count( nClientID ) )
+	{
+		SPeerSession &session = peerSessions.at( nClientID );
+		if ( session.pStandby && session.pStandby->GetRoute() == EPeerConnectionRoute::Relay )
+		{
+			setup.pConnection = session.pStandby;
+			setup.bTested = session.bStandbyReady;
+		}
+	}
+	if ( setup.bInitiator )
+	{
+		// Selection precedes the relay test on the same ordered lobby stream.
+		SendPeerSetup( nClientID, CPeerSetupPacket::SelectRelay );
+	}
+	pNet->SendPacket( new CThroughServerConnectionPacket( 0, nClientID, nOurGameID ) );
+	if ( !setup.pConnection )
+	{
+		setup.pConnection = new CThroughServerConnection( nClientID, pNet );
+	}
+	GetNetLogger()->Log(
+			"client", fmt::format( "peer {} selecting server relay after {} direct attempts", nClientID, setup.nAttempt ) );
+}
+
+void CPlayGameProcessor::ProcessPeerSetup( int nClientID, const CPeerSetupPacket &packet )
+{
+	if ( packet.nGameID != nOurGameID || packet.nAttempt < 1 )
+	{
+		return;
+	}
+	if ( packet.eAction == CPeerSetupPacket::SwitchRoute || packet.eAction == CPeerSetupPacket::ConfirmRoute ||
+	     packet.eAction == CPeerSetupPacket::RejectRoute )
+	{
+		ProcessRouteSwitch( nClientID, packet );
+		return;
+	}
+	if ( !packet.bRecovery && packet.nAttempt > CSimpleClientEffort::DIRECT_ATTEMPTS )
+	{
+		return;
+	}
+	const auto session = peerSessions.find( nClientID );
+	if ( packet.bRecovery && ( session == peerSessions.end() || session->second.nSetupID != packet.nSetupID ) )
+	{
+		return;
+	}
+	if ( packet.eAction == CPeerSetupPacket::RequestRecovery )
+	{
+		if ( packet.bRecovery && session->second.bInitiator && packet.nAttempt == session->second.nAttempt )
+		{
+			BeginPeerRecovery( nClientID );
+		}
+		return;
+	}
+	if ( session != peerSessions.end() && peerSetups.count( nClientID ) == 0 )
+	{
+		// Our direct confirmation can cross the initiator's deadline. Its next attempt or final relay
+		// selection continues this same session, including messages already sent on the first route.
+		const SPeerSession &active = session->second;
+		if ( active.bInitiator || active.nSetupID != packet.nSetupID ||
+		     ( !packet.bRecovery && active.route != EPeerConnectionRoute::Direct ) )
+		{
+			return;
+		}
+		const bool bRetry = packet.eAction == CPeerSetupPacket::BeginAttempt && packet.nAttempt == active.nAttempt + 1;
+		const bool bFallback = packet.eAction == CPeerSetupPacket::SelectRelay && packet.nAttempt == active.nAttempt &&
+		                       ( packet.bRecovery || packet.nAttempt == CSimpleClientEffort::DIRECT_ATTEMPTS );
+		if ( !bRetry && !bFallback )
+		{
+			return;
+		}
+		PreparePeerRecovery( nClientID );
+		peerSetups.at( nClientID ).bRecovery = packet.bRecovery;
+	}
+	const auto found = peerSetups.find( nClientID );
+	// Only accept setup from a server-introduced room member, for this room.
+	if ( found == peerSetups.end() || found->second.bRecovery != packet.bRecovery )
+	{
+		return;
+	}
+	SPeerSetup &setup = found->second;
+	if ( !setup.bInitiator && packet.eAction == CPeerSetupPacket::BeginAttempt &&
+	     setup.route != EPeerConnectionRoute::Relay && packet.nAttempt > setup.nAttempt &&
+	     ( setup.nAttempt == 0 || setup.nSetupID == packet.nSetupID ) )
+	{
+		setup.nSetupID = packet.nSetupID;
+		setup.nAttempt = packet.nAttempt;
+		setup.dwStartTime = GetCurrentTimeMilliseconds();
+		setup.route = EPeerConnectionRoute::Unknown;
+		setup.bTested = false;
+		setup.bConfirmed = false;
+		setup.packets.clear();
+		setup.pConnection = nullptr;
+		connectionEfforts.erase( nClientID );
+		CreateConnectionEffort( new CSimpleServerEffort( nMyServerID,
+		                                                 nClientID,
+		                                                 setup.szIP,
+		                                                 setup.nPort,
+		                                                 pNet,
+		                                                 pAcceptGamersNet,
+		                                                 pLinksManager,
+		                                                 nOurGameID,
+		                                                 setup.nSetupID,
+		                                                 setup.nAttempt ),
+		                        nClientID );
+		SendPeerSetup( nClientID, CPeerSetupPacket::AcceptAttempt );
+		return;
+	}
+	if ( setup.nSetupID != packet.nSetupID || setup.nAttempt != packet.nAttempt )
+	{
+		return;
+	}
+	if ( setup.bInitiator )
+	{
+		if ( packet.eAction == CPeerSetupPacket::AcceptAttempt && setup.pClientEffort )
+		{
+			setup.pClientEffort->AcceptAttempt( packet );
+		}
+		else if ( ( packet.eAction == CPeerSetupPacket::ConfirmDirect && setup.route == EPeerConnectionRoute::Direct ) ||
+		          ( packet.eAction == CPeerSetupPacket::ConfirmRelay && setup.route == EPeerConnectionRoute::Relay ) )
+		{
+			setup.bConfirmed = true;
+		}
+	}
+	else if ( setup.route != EPeerConnectionRoute::Relay )
+	{
+		if ( packet.eAction == CPeerSetupPacket::SelectRelay &&
+		     ( setup.bRecovery || setup.nAttempt == CSimpleClientEffort::DIRECT_ATTEMPTS ) )
+		{
+			SelectRelay( nClientID );
+		}
+		else if ( packet.eAction == CPeerSetupPacket::SelectDirect )
+		{
+			setup.route = EPeerConnectionRoute::Direct;
+			setup.dwStartTime = GetCurrentTimeMilliseconds();
+		}
+	}
+}
+
+void CPlayGameProcessor::FinishPeerSetup( int nClientID )
+{
+	SPeerSetup &setup = peerSetups.at( nClientID );
+	GetNetLogger()->Log( "client",
+	                     fmt::format( "peer {} connected via {}",
+	                                  nClientID,
+	                                  setup.route == EPeerConnectionRoute::Direct ? "direct UDP" : "server relay" ) );
+	joiningPeers.erase( nClientID );
+	const auto [sessionIt, bNewSession] = peerSessions.try_emplace( nClientID );
+	SPeerSession &session = sessionIt->second;
+	session.bInitiator = setup.bInitiator;
+	session.nSetupID = setup.nSetupID;
+	session.nAttempt = setup.nAttempt;
+	session.szIP = setup.szIP;
+	session.nPort = setup.nPort;
+	session.pClientEffort = setup.pClientEffort;
+	session.route = setup.route;
+	const auto old = connections.find( nClientID );
+	if ( old != connections.end() && old->second->GetRoute() != setup.route )
+	{
+		session.pStandby = old->second;
+		session.bStandbyReady = true;
+	}
+	connections[nClientID] = setup.pConnection;
+	if ( session.pStandby == setup.pConnection )
+	{
+		session.pStandby = nullptr;
+		session.bStandbyReady = false;
+	}
+	session.bRecoveryRequested = false;
+	session.pendingRoute = EPeerConnectionRoute::Unknown;
+	session.bBetter = false;
+	session.lastSwitch = GetCurrentTimeMilliseconds();
+	session.dwLastReceive = session.dwLastAckProgress = session.dwLastHeartbeat = GetCurrentTimeMilliseconds();
+	if ( bNewSession )
+	{
+		PushPacket( new CNewGameClient( nClientID ) );
+	}
+	for ( const auto &packet : setup.packets )
+	{
+		ReceiveSessionPacket( packet );
+	}
+	peerSetups.erase( nClientID );
+	ConfigurePeerProbes( nClientID );
+	FlushSessionPackets( nClientID );
+}
+
+void CPlayGameProcessor::ProcessPeerSetups()
+{
+	std::vector<int> ready, failed;
+	for ( auto &entry : peerSetups )
+	{
+		const int nClientID = entry.first;
+		SPeerSetup &setup = entry.second;
+		const bool bTested = setup.bTested && setup.pConnection && setup.pConnection->IsAlive();
+		CSimpleClientEffort *effort =
+				setup.bInitiator && setup.route != EPeerConnectionRoute::Relay ? setup.pClientEffort.GetPtr() : nullptr;
+		if ( effort )
+		{
+			setup.nAttempt = effort->GetAttempt();
+			if ( setup.route == EPeerConnectionRoute::Unknown && bTested &&
+			     setup.pConnection->GetRoute() == EPeerConnectionRoute::Direct )
+			{
+				setup.route = EPeerConnectionRoute::Direct;
+				setup.dwStartTime = GetCurrentTimeMilliseconds();
+				SendPeerSetup( nClientID, CPeerSetupPacket::SelectDirect );
+			}
+		}
+		if ( bTested && setup.pConnection->GetRoute() == setup.route && setup.route != EPeerConnectionRoute::Unknown )
+		{
+			if ( !setup.bInitiator )
+			{
+				SendPeerSetup( nClientID,
+				               setup.route == EPeerConnectionRoute::Direct ? CPeerSetupPacket::ConfirmDirect
+				                                                           : CPeerSetupPacket::ConfirmRelay );
+				setup.bConfirmed = true;
+			}
+			if ( setup.bConfirmed )
+			{
+				ready.push_back( nClientID );
+				continue;
+			}
+		}
+		// The direct attempt includes confirmation from both ends. A one-way test must still
+		// advance to the next endpoint or the relay when its original deadline expires.
+		if ( effort && ( effort->GetState() == CConnectionEffort::ES_FAILED || effort->IsAttemptExpired() ) )
+		{
+			if ( setup.nAttempt == 0 )
+			{
+				// Registration/introduction failed, so no peer handshake is possible.
+				failed.push_back( nClientID );
+			}
+			else if ( setup.nAttempt == effort->GetAttemptLimit() )
+			{
+				SelectRelay( nClientID );
+			}
+			else
+			{
+				setup.route = EPeerConnectionRoute::Unknown;
+				setup.bTested = false;
+				setup.bConfirmed = false;
+				setup.pConnection = nullptr;
+				setup.packets.clear();
+				effort->StartNextPeerConnection();
+				setup.nAttempt = effort->GetAttempt();
+				CreateConnectionEffort( effort, nClientID );
+			}
+			continue;
+		}
+		// Keep a tentative acceptor around for the initiator's next direct attempt or relay choice.
+		// A published session retains its queued commands under the existing lag/departure policy.
+		const uint32_t timeout = setup.route == EPeerConnectionRoute::Relay ? ROUTE_CONFIRM_TIMEOUT : JOIN_TIMEOUT;
+		if ( !peerSessions.count( nClientID ) && GetCurrentTimeMilliseconds() - setup.dwStartTime >= timeout )
+		{
+			failed.push_back( nClientID );
+		}
+	}
+	for ( int nClientID : ready )
+	{
+		FinishPeerSetup( nClientID );
+	}
+	for ( int nClientID : failed )
+	{
+		if ( joiningPeers.find( nClientID ) != joiningPeers.end() )
+		{
+			pNet->SendPacket( new CLeaveGamePacket( 0, nOurGameID ) );
+			Clear();
+			PushPacket( new CConnectGameFailed() );
+			return;
+		}
+		peerSetups.erase( nClientID );
+		connectionEfforts.erase( nClientID );
+		connections.erase( nClientID );
+	}
+}
+
+EPeerConnectionRoute CPlayGameProcessor::GetPeerRoute( int nClientID ) const
+{
+	const auto connection = connections.find( nClientID );
+	return connection != connections.end() &&
+	               ( peerSessions.count( nClientID ) || peerSetups.find( nClientID ) == peerSetups.end() )
+	           ? connection->second->GetRoute()
+	           : EPeerConnectionRoute::Unknown;
 }
 
 bool CPlayGameProcessor::CreateConnectionEffort( CConnectionEffort *pEffort, const int nClientServerID )
@@ -355,16 +844,17 @@ bool CPlayGameProcessor::ProcessGameConnectingClientAccepted( CGameConnectingCli
 
 bool CPlayGameProcessor::ProcessClientWasKicked( CGameClientWasKicked *pPacket )
 {
-	TConnections::iterator iter = connections.find( pPacket->nKicked );
-	if ( iter != connections.end() )
-	{
-		// Server notifications can follow forwarded game packets in the same
-		// receive batch. Deliver those packets before destroying their queue.
-		DrainConnectionPackets( iter->second );
-		connections.erase( iter );
-	}
+	DrainDepartingConnections( pPacket->nKicked );
+	RemovePeerProbes( pPacket->nKicked );
+	connections.erase( pPacket->nKicked );
 	PushPacket( pPacket );
+	// A kicked room member no longer owes us a handshake, even if the kick arrived during our join.
+	joiningPeers.erase( pPacket->nKicked );
 	connectionEfforts.erase( pPacket->nKicked );
+	pendingServerRemovals.erase( pPacket->nKicked );
+	peerSetups.erase( pPacket->nKicked );
+	peerSessions.erase( pPacket->nKicked );
+	failedDirectPeers.erase( pPacket->nKicked );
 
 	return true;
 }
@@ -375,25 +865,47 @@ void CPlayGameProcessor::SendGamePacket( CNetPacket *pPacket, bool bBroadcast )
 
 	if ( !bBroadcast )
 	{
+		if ( peerSessions.find( pPacket->nClientID ) != peerSessions.end() )
+		{
+			QueueSessionPacket( pPacket->nClientID, pPacket );
+			return;
+		}
 		TConnections::iterator iter = connections.find( pPacket->nClientID );
-		if ( iter != connections.end() )
+		if ( iter != connections.end() && peerSetups.find( iter->first ) == peerSetups.end() )
 		{
 			iter->second->SendGamePacket( pPacket );
 		}
 	}
 	else
 	{
+		for ( const auto &entry : peerSessions )
+		{
+			QueueSessionPacket( entry.first, pPacket );
+		}
 		for ( TConnections::iterator iter = connections.begin(); iter != connections.end(); ++iter )
 		{
-			iter->second->SendGamePacket( pPacket );
+			if ( peerSetups.find( iter->first ) == peerSetups.end() &&
+			     peerSessions.find( iter->first ) == peerSessions.end() )
+			{
+				iter->second->SendGamePacket( pPacket );
+			}
 		}
 	}
 }
 
 void CPlayGameProcessor::Clear()
 {
+	for ( const auto &entry : peerSessions )
+	{
+		RemovePeerProbes( entry.first );
+	}
 	pAcceptGamersNet = 0;
 	connections.clear();
+	peerSetups.clear();
+	peerSessions.clear();
+	failedDirectPeers.clear();
+	joiningPeers.clear();
+	pendingServerRemovals.clear();
 	connectionEfforts.clear();
 	pConnectGamePacket = 0;
 	pConnectServerProcessor = 0;
@@ -417,14 +929,46 @@ bool CPlayGameProcessor::ProcessPacket( CNetPacket *pPacket )
 		++iter;
 	}
 
-	TConnections::iterator conn_iter = connections.begin();
-	while ( !bProcessed && conn_iter != connections.end() )
+	for ( const auto &connection : GetConnections() )
 	{
-		bProcessed = conn_iter->second->ProcessPacketFromServer( pPacket );
-		++conn_iter;
+		if ( !bProcessed )
+		{
+			bProcessed = connection->ProcessPacketFromServer( pPacket );
+		}
 	}
 
 	return bProcessed ? true : CPacketProcessor::ProcessPacket( pPacket );
+}
+
+bool CPlayGameProcessor::ProcessPeerSetupEnvelope( CNetPacket *pPacket )
+{
+	auto *envelope = dynamic_cast<CDirectPacketToClient *>( pPacket );
+	if ( !envelope )
+	{
+		return false;
+	}
+	auto *address = dynamic_cast<CClientGameConnectInfo *>( envelope->pPacket.GetPtr() );
+	if ( auto *probe = dynamic_cast<CPeerPathProbePacket *>( envelope->pPacket.GetPtr() ) )
+	{
+		ProcessPeerProbe( envelope->nClient, *probe );
+		return true;
+	}
+	if ( auto *setup = dynamic_cast<CPeerSetupPacket *>( envelope->pPacket.GetPtr() ) )
+	{
+		ProcessPeerSetup( envelope->nClient, *setup );
+		return true;
+	}
+	if ( !address )
+	{
+		return false;
+	}
+	// Preserve the server-authenticated sender, and consume only setup hints.
+	const auto effort = connectionEfforts.find( envelope->nClient );
+	if ( envelope->nClient == address->nClient2Connect && effort != connectionEfforts.end() )
+	{
+		effort->second->AddPeerLocalAddress( address->szIP, address->nPort );
+	}
+	return true;
 }
 
 bool CPlayGameProcessor::ProcessKickClient( CGameKickClient *pPacket )
@@ -441,12 +985,7 @@ bool CPlayGameProcessor::ProcessGameKilled( CGameKilled *pPacket )
 {
 	if ( nOurGameID == pPacket->nGame )
 	{
-		// As with a single-client departure, the server can kill the room in
-		// the same batch that delivered its final relayed game packets.
-		for ( TConnections::iterator iter = connections.begin(); iter != connections.end(); ++iter )
-		{
-			DrainConnectionPackets( iter->second );
-		}
+		DrainDepartingConnections();
 		Clear();
 		PushPacket( pPacket );
 	}
@@ -464,18 +1003,38 @@ bool CPlayGameProcessor::ProcessConnectedGameID( CConnectedGameID *pPacket )
 
 bool CPlayGameProcessor::ProcessGameClientDead( CGameClientDead *pPacket )
 {
-	TConnections::iterator iter = connections.find( pPacket->nDeadClient );
-	if ( iter != connections.end() )
+	if ( peerSetups.find( pPacket->nDeadClient ) != peerSetups.end() &&
+	     peerSessions.find( pPacket->nDeadClient ) == peerSessions.end() )
 	{
-		// A relay may already hold the departing host's final drop or outcome
-		// packet. Preserve its order before publishing the removal notification.
-		DrainConnectionPackets( iter->second );
-		PushPacket( new CGameClientRemoved( pPacket->nDeadClient ) );
-		connections.erase( iter );
+		if ( joiningPeers.find( pPacket->nDeadClient ) != joiningPeers.end() )
+		{
+			pNet->SendPacket( new CLeaveGamePacket( 0, nOurGameID ) );
+			Clear();
+			PushPacket( new CConnectGameFailed() );
+		}
+		else
+		{
+			peerSetups.erase( pPacket->nDeadClient );
+			connectionEfforts.erase( pPacket->nDeadClient );
+			connections.erase( pPacket->nDeadClient );
+		}
 		return true;
 	}
-
-	return false;
+	// A retired direct connection can still have an ordered server subscription.
+	if ( !connections.count( pPacket->nDeadClient ) && !pendingServerRemovals.count( pPacket->nDeadClient ) )
+	{
+		return false;
+	}
+	DrainDepartingConnections( pPacket->nDeadClient );
+	connections.erase( pPacket->nDeadClient );
+	RemovePeerProbes( pPacket->nDeadClient );
+	pendingServerRemovals.erase( pPacket->nDeadClient );
+	connectionEfforts.erase( pPacket->nDeadClient );
+	peerSetups.erase( pPacket->nDeadClient );
+	peerSessions.erase( pPacket->nDeadClient );
+	failedDirectPeers.erase( pPacket->nDeadClient );
+	PushPacket( new CGameClientRemoved( pPacket->nDeadClient ) );
+	return true;
 }
 
 void CPlayGameProcessor::TogglePauseAcceptGamersNet( bool bPause )

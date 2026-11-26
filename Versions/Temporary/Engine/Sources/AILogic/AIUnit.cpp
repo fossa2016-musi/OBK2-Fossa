@@ -16,6 +16,7 @@
 #include "CombatEstimator.h"
 #include "Commands.h"
 #include "Common_RTS_AI/StaticMapHeights.h"
+#include "CommonStates.h"
 #include "DBAIConsts.h"
 #include "ExecutorAdrenalineRush.h"
 #include "ExecutorAmbush.h"
@@ -39,6 +40,7 @@
 #include "GlobalWarFog.h"
 #include "Graveyard.h"
 #include "GroupLogic.h"
+#include "HitProtection.h"
 #include "NewUpdater.h"
 #include "port/wordpack.h"
 #include "Probability.h"
@@ -60,6 +62,7 @@
 
 #include "AILogic_export.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -165,13 +168,14 @@ void CAIUnit::SendNTotalKilledUnits( const int nPlayerOfShoot,
 const SAINotifyHitInfo::EHitType CAIUnit::ProcessExactHit( const SRect &combatRect,
                                                            const CVec2 &explCoord,
                                                            const int nRandPiercing,
-                                                           const int nRandArmor ) const
+                                                           const int nRandArmor,
+                                                           const CExplosion *pExpl ) const
 {
 	// попали по комбат системе
 	if ( combatRect.IsPointInside( explCoord ) )
 	{
 		// пробили
-		if ( nRandPiercing >= nRandArmor && !IsSavedByCover() )
+		if ( nRandPiercing >= nRandArmor && !IsSavedByCover( pExpl ) )
 		{
 			return SAINotifyHitInfo::EHT_HIT;
 		}
@@ -214,25 +218,28 @@ bool CAIUnit::ProcessCumulativeExpl( CExplosion *pExpl, const int nArmorDir, con
 		const bool bConfiguredOverheadImpact =
 				shell.etrajectory == NDb::SWeaponRPGStats::SShell::TRAJECTORY_ATGM_TOP_ATTACK && shell.pMissleParams &&
 				shell.pMissleParams->bAimsForTop &&
-				fabs( GetVisZ() + AI_TILE_SIZE + shell.pMissleParams->fTopTargetingHeight - vExplCoord3D.z ) <=
+				std::fabs( GetVisZ() + AI_TILE_SIZE + shell.pMissleParams->fTopTargetingHeight - vExplCoord3D.z ) <=
 						AI_TILE_SIZE * 2.0f;
 
 		// попали визуально
 		// DebugTrace( "Player %d: %2.3f, %s", player, fabs( GetCenterPlain() - vExplCoord ), unitRect.IsPointInside( vExplCoord ) ? "true" : "false" );
 		// An overhead fuse is an exact hit at its configured visual height, even beyond legacy unit-height tolerance.
-		if ( ( bConfiguredOverheadImpact || fabs( GetVisZ() - vExplCoord3D.z ) <= AI_TILES_IN_VIS_TILE * AI_TILE_SIZE ) &&
+		if ( ( bConfiguredOverheadImpact ||
+		       std::fabs( GetVisZ() - vExplCoord3D.z ) <= AI_TILES_IN_VIS_TILE * AI_TILE_SIZE ) &&
 		     unitRect.IsPointInside( vExplCoord ) )
 		{
 			const int nRandArmor = GetRandArmorByDir( nArmorDir, pExpl->GetAttackDir(), unitRect );
 			// если бьёт снизу, or with ignore AABBCoef ability on, то не сжимать
 			CAIUnit *pWhoFired = pExpl->GetWhoFire();
-			if ( nArmorDir != 1 && ( IsValidObj( pWhoFired ) && !pWhoFired->IsIgnoreAABBCoeff() ) )
+			// A successful crack keeps the full footprint, but still requires penetration and cover checks.
+			if ( nArmorDir != 1 && ( IsValidObj( pWhoFired ) && !pWhoFired->IsIgnoreAABBCoeff() ) &&
+			     !NHitProtection::CracksAABB( pExpl->GetShellStats(), *GetStats() ) )
 			{
 				unitRect.Compress( GetRemissiveCoeff() );
 			}
 
 			const SAINotifyHitInfo::EHitType eHitType =
-					ProcessExactHit( unitRect, vExplCoord, pExpl->GetRandomPiercing(), nRandArmor );
+					ProcessExactHit( unitRect, vExplCoord, pExpl->GetRandomPiercing(), nRandArmor, pExpl );
 
 			if ( pExpl->GetWhoFire() )
 			{
@@ -283,8 +290,13 @@ bool CAIUnit::ProcessAreaDamage( const class CExplosion *pExpl,
 	const CVec2 vExplCoord2D( vExplCoord3D.x, vExplCoord3D.y );
 	const CVec2 vUnitCenter( GetCenterPlain() );
 	const float fDist2 = fabs2( vUnitCenter - vExplCoord2D );
-	const float fZDiff = fabs( GetVisZ() - vExplCoord3D.z );
+	const float fZDiff = std::fabs( GetVisZ() - vExplCoord3D.z );
 	const uint64_t nRngBefore = NAsyncExplosionDebug::GetRandomCallCounter();
+	const IAILogic *pLogic = Singleton<IAILogic>();
+	const NDb::SAIGameConsts *pConsts = pLogic ? pLogic->GetAIConsts() : nullptr;
+	const bool bResistanceBased = pConsts && pConsts->eAreaDamageSystem == NDb::SAIGameConsts::ResistanceBased;
+	// New-mode infantry uses Area2 directly, without a second attempt after a failed resistance or cover roll.
+	const float fDamageRadius = bResistanceBased && GetStats()->IsInfantry() ? fRadius : fSmallRadius;
 
 	bool bPreconditionsPassed = false;
 	bool bCoverCalled = false;
@@ -297,24 +309,36 @@ bool CAIUnit::ProcessAreaDamage( const class CExplosion *pExpl,
 	{
 		bPreconditionsPassed = true;
 		bCoverCalled = true;
-		bSavedByCover = IsSavedByCover();
+		bSavedByCover = IsSavedByCover( pExpl );
 
 		if ( !bSavedByCover )
 		{
 			SRect unitRect = GetUnitRect();
-			if ( nArmorDir != 1 )
+			// Both systems retain cover and AABB cracking before their own splash damage gate.
+			if ( nArmorDir != 1 && !NHitProtection::CracksAABB( pExpl->GetShellStats(), *GetStats() ) )
 			{
 				unitRect.Compress( GetRemissiveCoeff() );
 			}
 
-			bCircleHit = unitRect.IsIntersectCircle( vExplCoord2D, fSmallRadius );
+			bCircleHit = unitRect.IsIntersectCircle( vExplCoord2D, fDamageRadius );
 			if ( bCircleHit )
 			{
-				bArmorPassed =
-						GetRandArmorByDir( nArmorDir, pExpl->GetAttackDir(), unitRect ) <= SConsts::ARMOR_FOR_AREA_DAMAGE;
+				// The trace's armor-pass flag records the selected system's gate; Legacy consumes its original rolls.
+				bArmorPassed = bResistanceBased ? NHitProtection::CracksAreaResistance( pExpl->GetShellStats(), *GetStats() )
+				                                : GetRandArmorByDir( nArmorDir, pExpl->GetAttackDir(), unitRect ) <=
+				                                      SConsts::ARMOR_FOR_AREA_DAMAGE;
 				if ( bArmorPassed )
 				{
-					TakeDamage( pExpl->GetRandomDamage() * SConsts::AREA_DAMAGE_COEFF,
+					float fDamageCoeff = SConsts::AREA_DAMAGE_COEFF;
+					if ( bResistanceBased )
+					{
+						// Measure from the explosion to the same combat box used above, including AABB compression.
+						const float fDistance = std::sqrt( unitRect.GetDistanceToPoint2( vExplCoord2D ) );
+						const float x = fDamageRadius > 0.0f ? std::clamp( fDistance / fDamageRadius, 0.0f, 1.0f ) : 1.0f;
+						const auto &falloff = pConsts->areaDamageFalloff;
+						fDamageCoeff = std::clamp( falloff.fa * x * x + falloff.fb * x + falloff.fc, 0.0f, 1.0f );
+					}
+					TakeDamage( pExpl->GetRandomDamage() * fDamageCoeff,
 					            &pExpl->GetShellStats(),
 					            pExpl->GetPlayerOfShoot(),
 					            pExpl->GetWhoFire() );
@@ -386,7 +410,7 @@ void CAIUnit::Init( const CVec2 &center,
 	RecordRandomCall();
 	//nAbilityLevel = -1;
 	bTrampled = false;
-	pStatsModifiers = new NDb::SUnitStatsModifier;
+	statsModifiers.Clear();
 	bAmphibianWaterModifierApplied = false;
 	bIgnoreAABBCoeff = false;
 	fCamoflage = 1.0f;
@@ -477,7 +501,7 @@ void CAIUnit::GetNewUnitInfo( SNewUnitInfo *pNewUnitInfo )
 	pNewUnitInfo->nPlayer = GetPlayer();
 	pNewUnitInfo->eReinfType = GetReinforcementType();
 	// Since this level is used to count abilities, send ability level
-	pNewUnitInfo->nExpLevel = theStatistics.GetAbilityLevel( GetPlayer(), GetReinforcementType() );
+	pNewUnitInfo->nExpLevel = GetAbilityLevel() - 1;
 }
 
 const NDb::SAmphibianStats *CAIUnit::GetAmphibianStats() const
@@ -582,7 +606,8 @@ void CAIUnit::UpdateAmphibianWaterModifier()
 		return;
 	}
 
-	ApplyStatsModifier( pAmphibianStats->pWaterStatsModifier, bNeedModifier );
+	SetStatsModifier( NStatsModifierSource::Water,
+	                  bNeedModifier ? pAmphibianStats->pWaterStatsModifier.GetPtr() : nullptr );
 	bAmphibianWaterModifierApplied = bNeedModifier;
 
 	// Water modifiers can change speed, so immediately keep movement caps coherent.
@@ -864,10 +889,14 @@ bool CAIUnit::UpdateUnitVisibilityForParty( const uint8_t party, const bool bVis
 {
 	const int bVisibilityChanged = int( bVisibility ) != visible4Party[party];
 	int bNewVisibility = visible4Party[party];
-	if ( lastTimeOfVis[party] == 0 && ( party == theCheats.GetNPartyForWarFog() || party == theDipl.GetMyParty() ) )
+	if ( lastTimeOfVis[party] == 0 )
 	{
+		// Fog history drives strategic AI too, so every peer initializes every side.
 		UpdateCrewAndTruckVisibility( party, bVisibility );
-		updater.AddUpdate( 0, ACTION_NOTIFY_CHANGE_VISIBILITY, this, bVisibility );
+		if ( party == theCheats.GetNPartyForWarFog() || party == theDipl.GetMyParty() )
+		{
+			updater.AddUpdate( 0, ACTION_NOTIFY_CHANGE_VISIBILITY, this, bVisibility );
+		}
 		lastTimeOfVis[party] = curTime;
 	}
 
@@ -988,6 +1017,11 @@ void CAIUnit::Segment()
 	{
 		CCommonUnit::Segment();
 		UpdateAmphibianWaterModifier();
+		// Turret angles are interpolated at simulation time even while the hull is stationary.
+		if ( HasSpecialSights() )
+		{
+			WarFogChanged();
+		}
 	}
 
 	bIsInTankPit = IsValidObj( pTankPit );
@@ -995,7 +1029,7 @@ void CAIUnit::Segment()
 	if ( pAntiArtillery )
 	{
 		pAntiArtillery->Segment( IsVisible( theDipl.GetMyParty() ) );
-		if ( theDipl.GetNeutralPlayer() != GetPlayer() )
+		if ( GetParty() != theDipl.GetNeutralParty() )
 		{
 			const int nEnemyParty = 1 - GetParty();
 			pUnitInfoForGeneral->UpdateAntiArtFire( pAntiArtillery->GetLastHeardTime( nEnemyParty ),
@@ -1018,6 +1052,11 @@ void CAIUnit::Segment()
 
 void CAIUnit::FreezeSegment()
 {
+	if ( HasSpecialSights() )
+	{
+		WarFogChanged();
+	}
+
 	if ( !theDipl.IsNetGame() )
 	{
 		if ( GetPlayer() != theDipl.GetMyNumber() && !GetStats()->IsAviation() )
@@ -1031,7 +1070,10 @@ void CAIUnit::FreezeSegment()
 				theCombatEstimator.DelUnit( this );
 			}
 		}
-
+	}
+	if ( !theDipl.IsNetGame() || theSupremeBeing.IsActive() )
+	{
+		// Enemy observations use the opposing diplomacy side, never the replay/local viewpoint.
 		pUnitInfoForGeneral->Segment();
 	}
 
@@ -1076,8 +1118,7 @@ void CAIUnit::CalcVisibility( const bool bIgnoreTime )
 			if ( bVisibilityChanged )
 			{
 				theSupremeBeing.SetUnitVisible( this, i, bVisibility );
-				if ( theDipl.GetNeutralPlayer() != GetPlayer() && !theDipl.IsAIPlayer( GetPlayer() ) &&
-				     theDipl.IsAIPlayer( i ) )
+				if ( theSupremeBeing.IsActive() && theDipl.GetDiplStatusForParties( GetParty(), i ) == EDI_ENEMY )
 				{
 					pUnitInfoForGeneral->UpdateVisibility( bVisibility );
 				}
@@ -1088,6 +1129,14 @@ void CAIUnit::CalcVisibility( const bool bIgnoreTime )
 				}
 			}
 		}
+		// Refresh client audio at the visibility cadence even when the unit remains hidden.
+		// Only the presentation transformer evaluates the observer-dependent sound gain.
+		const IAILogic *pLogic = Singleton<IAILogic>();
+		const NDb::SAIGameConsts *pConsts = pLogic ? pLogic->GetAIConsts() : nullptr;
+		if ( pConsts && std::isfinite( pConsts->fFOWSoundDistance ) && pConsts->fFOWSoundDistance >= 0.0f )
+		{
+			updater.AddUpdate( 0, ACTION_NOTIFY_CHANGE_VISIBILITY, this, IsVisibleByPlayer() );
+		}
 		creationTime = curTime;
 	}
 }
@@ -1096,6 +1145,10 @@ void CAIUnit::GetRPGStats( SAINotifyRPGStats *pStats )
 {
 	pStats->fHitPoints = GetHitPoints();
 	pStats->nObjUniqueID = GetUniqueId();
+	if ( GetScenarioTracker() && GetScenarioTracker()->GetGameType() != IAIScenarioTracker::EGT_SINGLE )
+	{
+		pStats->nExpLevel = GetAbilityLevel() - 1;
+	}
 
 	pStats->nSupply = 0;
 	for ( int i = 0; i < GetNCommonGuns(); ++i )
@@ -1104,6 +1157,7 @@ void CAIUnit::GetRPGStats( SAINotifyRPGStats *pStats )
 		SAINotifyRPGStats::SWeaponAmmo ammo;
 		ammo.pStats = pGunStats.pWeapon;
 		ammo.nAmmo = GetNAmmo( i );
+		ammo.reload = GetGuns()->GetReloadInfo( i );
 		pStats->ammo.push_back( ammo );
 	}
 
@@ -1153,14 +1207,42 @@ const float CAIUnit::GetSightRadius() const
 	return GetStatsModifier()->sightRange.Get( GetStats()->fSight ) * SConsts::TILE_SIZE;
 }
 
-void CAIUnit::ApplyStatsModifier( const NDb::SUnitStatsModifier *pModifier, const bool bForward )
+void CAIUnit::SetStatsModifier( const std::string &szSource, const NDb::SUnitStatsModifier *pModifier )
 {
-	if ( pModifier )
+	const auto previous = GetStatsModifier()->weaponRelaxTime;
+	statsModifiers.Set( szSource, pModifier );
+	const auto &current = GetStatsModifier()->weaponRelaxTime;
+	if ( previous.fAddBonus == current.fAddBonus && previous.fMultBonus == current.fMultBonus &&
+	     previous.nZeroCount == current.nZeroCount )
 	{
-		pStatsModifiers->Apply( *pModifier, bForward );
-		//NI_ASSERT( CAIUnit::GetSightRadius() / ( 2 * SConsts::TILE_SIZE ) <= theWarFog.GetMaxRadius(),
-		//	StrFmt( "DESIGNERS BUG: Invalid sight radius for unit %s after appling modificator %s", NDb::GetResName( GetStats() ), NDb::GetResName( pModifier ) ) );
+		return;
 	}
+	// The HUD animates a snapshot. Refresh it when bonuses change during a cooldown,
+	// including removal, rather than waiting for another shot to publish the new duration.
+	if ( GetGuns() )
+	{
+		updater.AddUpdate( 0, ACTION_NOTIFY_RPG_CHANGED, this, -1 );
+		for ( int i = 0; i < GetNGuns(); ++i )
+		{
+			const CBasicGun *pGun = GetGun( i );
+			if ( pGun && pGun->GetOwner() == this )
+			{
+				if ( CBuilding *pBuilding = pGun->GetMountBuilding() )
+				{
+					// A mounted weapon is displayed on its building, using its soldier's bonuses.
+					updater.AddUpdate( 0, ACTION_NOTIFY_RPG_CHANGED, pBuilding, -1 );
+					break;
+				}
+			}
+		}
+	}
+}
+
+void CAIUnit::SetAbilityStatsModifier( NDb::EUnitSpecialAbility eAbility, bool bActive )
+{
+	// Removal depends only on the source, even if its ability descriptor is no longer available.
+	const NDb::SUnitSpecialAblityDesc *pDesc = bActive ? GetUnitAbilityDesc( eAbility ) : nullptr;
+	SetStatsModifier( NStatsModifierSource::Ability( eAbility ), pDesc ? pDesc->pStatsBonus.GetPtr() : nullptr );
 }
 
 const float CAIUnit::GetCamouflage() const
@@ -1280,7 +1362,7 @@ void CAIUnit::Fired( const float fGunRadius, const int nGun )
 
 void CAIUnit::UpdateUnitsRequestsForResupply()
 {
-	if ( !theDipl.IsNetGame() )
+	if ( !theDipl.IsNetGame() || theSupremeBeing.IsActive() )
 	{
 		if ( !IsAlive() || IsRefInvalid() )
 		{
@@ -1331,13 +1413,19 @@ void CAIUnit::UpdateUnitsRequestsForResupply()
 void CAIUnit::ChangePlayer( const uint8_t cPlayer )
 {
 	const uint8_t cOldPlayer = GetPlayer();
+	if ( transferredExperience.IsTransferred() )
+	{
+		// Also keep the baseline correct if a script later changes a donated unit's owner.
+		transferredExperience.Transfer( GetXPLevel() - 1, theStatistics.GetXPLevel( cPlayer, GetReinforcementType() ) );
+	}
 	if ( GetParty() != theDipl.GetNParty( cPlayer ) )
 	{
 		theFeedBackSystem.RemovedAllFeedbacks( nUniqueID );
-		if ( !theDipl.IsNetGame() )
-		{
-			theSupremeBeing.UnitChangedParty( this, theDipl.GetNParty( cPlayer ) );
-		}
+	}
+	if ( cOldPlayer != cPlayer )
+	{
+		// Also release units transferred between allied bots with different generals.
+		theSupremeBeing.UnitChangedParty( this, theDipl.GetNParty( cPlayer ) );
 	}
 
 	if ( theBalanceTest.IsActive() && !theBalanceTest.HasShoot( GetPlayer() ) )
@@ -1396,8 +1484,45 @@ void CAIUnit::ChangePlayer( const uint8_t cPlayer )
 	{
 		GetFormation()->ChangePlayer( cPlayer );
 	}
+	else if ( cOldPlayer != cPlayer )
+	{
+		// Register only after ownership-dependent state and fog have been updated.
+		theSupremeBeing.AddReinforcement( this );
+	}
 
-	InitSpecialAbilities();
+	if ( !transferredExperience.IsTransferred() )
+	{
+		// Donated units already have their abilities; reinitializing passive abilities would apply bonuses twice.
+		InitSpecialAbilities();
+	}
+}
+
+void CAIUnit::PrepareTransfer( int nTargetPlayer )
+{
+	transferredExperience.Transfer( GetXPLevel() - 1, theStatistics.GetXPLevel( nTargetPlayer, GetReinforcementType() ) );
+}
+
+void CAIUnit::UpdateTransferredExperience()
+{
+	const int nOldLevel = GetXPLevel() - 1;
+	if ( !transferredExperience.UpdateOwnerLevel( theStatistics.GetXPLevel( GetPlayer(), GetReinforcementType() ) ) )
+	{
+		return;
+	}
+	const int nNewLevel = GetXPLevel() - 1;
+	const NDb::SAIGameConsts *pConsts = Singleton<IAILogic>()->GetAIConsts();
+	for ( const NDb::SAIExpLevel *pLevels : pConsts->common.expLevels )
+	{
+		if ( pLevels && pLevels->eDBType == GetReinforcementType() && !pLevels->levels.empty() )
+		{
+			// Replace the unit's experience source, including a retained bonus from its previous owner.
+			SetStatsModifier( NStatsModifierSource::Experience,
+			                  pLevels->levels[(std::min<int>)( nNewLevel, pLevels->levels.size() - 1 )].pStatsBonus );
+			break;
+		}
+	}
+	InitSpecialAbilities( nOldLevel + 1 );
+	updater.AddUpdate( 0, ACTION_NOTIFY_RPG_CHANGED, this, -1 );
 }
 
 float CAIUnit::GetRemissiveCoeff() const
@@ -1717,6 +1842,12 @@ IObstacle *CAIUnit::LookForObstacle()
 
 const float CAIUnit::GetTargetScanRadius()
 {
+	if ( UsesAggressiveTargeting() )
+	{
+		// Shared visibility can reveal targets beyond both personal sight and the usual call-for-help radius.
+		return GetMaxFireRange();
+	}
+
 	// дальнобойное AI орудие
 	if ( theDipl.IsAIPlayer( GetPlayer() ) && GetFirstArtilleryGun() != 0 && !DoesReservePosExist() )
 	{
@@ -1761,7 +1892,13 @@ bool CAIUnit::LookForTargetInRange( CAIUnit *pCurTarget,
 			     theDipl.GetDiplStatus( GetPlayer(), pCachedEnemy->GetPlayer() ) == EDI_ENEMY )
 			{
 				AddUnitToShootEstimator( pCachedEnemy );
-				break;
+				if ( ( !UsesAggressiveTargeting() && !( BlocksLooseAirAttacks() && pCachedEnemy->GetStats()->IsAviation() ) ) ||
+				     GetBestShootEstimatedUnit() )
+				{
+					break;
+				}
+				// A hidden or unreachable cached enemy must not mask another valid stationary shot.
+				++it;
 			}
 			else
 			{
@@ -1846,6 +1983,19 @@ bool CAIUnit::LookForTargetInRange( CAIUnit *pCurTarget,
 	// зенитная артиллерия
 	if ( bIteratePlanes && *pBestTarget == 0 && CanShootToPlanes() )
 	{
+		if ( BlocksLooseAirAttacks() )
+		{
+			// The legacy AA estimator can choose aircraft anywhere on the map, even without a usable shot.
+			// Use the mech estimator to consider every eligible gun and keep only stationary firing solutions.
+			for ( CPlanesIter iter; !iter.IsFinished(); iter.Iterate() )
+			{
+				AddUnitToShootEstimator( *iter );
+			}
+			*pBestTarget = GetBestShootEstimatedUnit();
+			*pGun = GetBestShootEstimatedGun();
+			return *pBestTarget;
+		}
+
 		CShootEstimatorLighAA estimatorAA;
 		estimatorAA.Init( this );
 
@@ -1982,6 +2132,23 @@ const bool CAIUnit::AttackTarget( CAIUnit *pTarget, CAIUnit *pCurTarget )
 {
 	if ( IsValidObj( pTarget ) && ( pCurTarget == 0 || pTarget != pCurTarget ) )
 	{
+		if ( UsesAggressiveTargeting() || ( BlocksLooseAirAttacks() && pTarget->GetStats()->IsAviation() ) )
+		{
+			CBasicGun *pGun = GetBestShootEstimatedGun();
+			// Revalidate cached choices before issuing an autonomous attack, including Hold Fire changes.
+			if ( GetBehaviourFire() != SBehaviour::EFAtWill || !CanShoot() || !pTarget->IsVisible( GetParty() ) ||
+			     theDipl.GetDiplStatus( GetPlayer(), pTarget->GetPlayer() ) != EDI_ENEMY || !pGun || pGun->GetNAmmo() <= 0 ||
+			     !pGun->CanShootToUnitWOMove( pTarget ) )
+			{
+				return false;
+			}
+			CAICommand *pCommand = new CAICommand( SAIUnitCmd( ACTION_COMMAND_ATTACK_UNIT, pTarget->GetUniqueId() ) );
+			pCommand->SetFromAI( true );
+			pCommand->SetStationaryAutoAttack();
+			InsertUnitCommand( pCommand );
+			return true;
+		}
+
 		if ( GetState()->GetName() == EUSN_MECHUNIT_REST_ON_BOARD )
 		{
 			theGroupLogic.UnitCommand( SAIUnitCmd( ACTION_MOVE_ONBOARD_ATTACK_UNIT, pTarget->GetUniqueId() ), this, false );
@@ -2029,6 +2196,13 @@ uint8_t CAIUnit::AnalyzeTargetScanInternal( CAIUnit *pCurTarget,
                                             CObjectBase *pCheckBuilding,
                                             const bool bOnlyShootWithoutMoving )
 {
+	if ( IsAggressiveAttacker() && ( GetBehaviourFire() != SBehaviour::EFAtWill ||
+	                                 ( GetState()->GetName() == EUSN_REST && !GetState()->IsRestState() ) ) )
+	{
+		// Explicit waits and Hold Fire also suppress the cached-target path below.
+		return 0;
+	}
+
 	if ( IsTimeToAnalyzeTargetScan() && theScanLimiter.CanScan() )
 	{
 		GetLastBehTime() = curTime;
@@ -2101,13 +2275,132 @@ void CAIUnit::RemoveAmbush()
 	updater.AddUpdate( 0, ACTION_NOTIFY_REMOVE_AMBUSH, this, -1 );
 }
 
+bool CAIUnit::HasSpecialSights() const
+{
+	const auto *pMechStats = dynamic_cast<const NDb::SMechUnitRPGStats *>( GetStats() );
+	return pMechStats && pMechStats->pExtendedStats && !pMechStats->pExtendedStats->specialSightsArray.empty();
+}
+
+bool CAIUnit::IsAggressiveAttacker() const
+{
+	const auto *pMechStats = dynamic_cast<const NDb::SMechUnitRPGStats *>( GetStats() );
+	return pMechStats && pMechStats->pExtendedStats && pMechStats->pExtendedStats->bAggressiveAttacker &&
+	       ( pMechStats->IsArmor() || ( pMechStats->IsSPG() && pMechStats->etype != NDb::RPG_TYPE_SPG_AAGUN ) );
+}
+
+bool CAIUnit::UsesAggressiveTargeting() const
+{
+	if ( !IsAggressiveAttacker() || !GetState() )
+	{
+		return false;
+	}
+	// Explicit move, attack, bombardment and ability orders retain their normal targeting rules.
+	return GetState()->IsRestState() || ( GetCurCmd() && GetCurCmd()->IsStationaryAutoAttack() );
+}
+
+bool CAIUnit::BlocksLooseAirAttacks() const
+{
+	const auto *pMechStats = dynamic_cast<const NDb::SMechUnitRPGStats *>( GetStats() );
+	return pMechStats && !pMechStats->IsAviation() && pMechStats->pExtendedStats &&
+	       pMechStats->pExtendedStats->bBlockLooseAirAttacks;
+}
+
 void CAIUnit::GetFogInfo( SWarFogUnitInfo *pInfo ) const
 {
+	pInfo->fSpyDiscoveryRange = GetStats()->fSpyDiscoveryRange;
 	pInfo->vPos.x = GetCenterTile().x / AI_TILES_IN_VIS_TILE;
 	pInfo->vPos.y = GetCenterTile().y / AI_TILES_IN_VIS_TILE;
 	pInfo->bPlane = GetStats()->IsAviation() || IsInSolidPlace();
 	pInfo->nRadius = IsInSolidPlace() ? 0 : GetSightRadius() / SConsts::TILE_SIZE / AI_TILES_IN_VIS_TILE;
 	pInfo->sector = SSector();
+	pInfo->specialSights.clear();
+	if ( IsInSolidPlace() )
+	{
+		return;
+	}
+	if ( const auto *pBinoculars = dynamic_cast<const CMechUseSpyglassState *>( GetState() ) )
+	{
+		// Binoculars preserve the regular circle and authored special sights.
+		pBinoculars->AddSight( pInfo );
+	}
+	if ( !HasSpecialSights() )
+	{
+		return;
+	}
+
+	const auto *pMechStats = static_cast<const NDb::SMechUnitRPGStats *>( GetStats() );
+	const float fFullTurn = 2.0f * PI;
+	for ( const NDb::SSpecialSight &sight : pMechStats->pExtendedStats->specialSightsArray )
+	{
+		if ( !std::isfinite( sight.fAngleStartRad ) || !std::isfinite( sight.fAngleEndRad ) ||
+		     !std::isfinite( sight.fSightRange ) || sight.fSightRange <= 0.0f ||
+		     sight.fAngleStartRad == sight.fAngleEndRad )
+		{
+			continue;
+		}
+
+		uint16_t wFacing = GetFrontDirection();
+		if ( !sight.szPlatformName.empty() )
+		{
+			bool bFound = false;
+			for ( int nPlatform = 0; nPlatform < pMechStats->GetPlatformsSize( GetUniqueId() ); ++nPlatform )
+			{
+				if ( pMechStats->GetPlatform( GetUniqueId(), nPlatform ).szRotatePoint != sight.szPlatformName )
+				{
+					continue;
+				}
+				// Platform zero is the hull; subsequent platforms correspond to simulation turrets.
+				if ( nPlatform == 0 )
+				{
+					bFound = true;
+				}
+				else if ( nPlatform <= GetNTurrets() && GetTurret( nPlatform - 1 ) )
+				{
+					wFacing += GetTurret( nPlatform - 1 )->GetHorCurAngle();
+					bFound = true;
+				}
+				break;
+			}
+			if ( !bFound )
+			{
+				continue;
+			}
+		}
+
+		const float fRange = GetStatsModifier()->sightRange.Get( sight.fSightRange );
+		if ( !std::isfinite( fRange ) || fRange <= 0.0f )
+		{
+			continue;
+		}
+		SWarFogSight extra;
+		// Clamp in floating point before conversion, including ranges too large to fit in an int.
+		extra.nRadius = int( (std::min)( fRange / AI_TILES_IN_VIS_TILE, float( theWarFog.GetMaxRadius() ) ) );
+		if ( extra.nRadius <= 0 )
+		{
+			continue;
+		}
+
+		// A complete turn is a circle. Smaller signed intervals wrap in the engine's angle space.
+		const double fSpan = double( sight.fAngleEndRad ) - double( sight.fAngleStartRad );
+		if ( std::abs( fSpan ) < fFullTurn )
+		{
+			const auto ToDirection = [fFullTurn, wFacing]( float fAngle )
+			{
+				float fWrapped = std::fmod( fAngle, fFullTurn );
+				if ( fWrapped < 0.0f )
+				{
+					fWrapped += fFullTurn;
+				}
+				return uint16_t( wFacing + int( fWrapped / fFullTurn * 65536.0f ) );
+			};
+			extra.sector = SSector( ToDirection( sight.fAngleStartRad ), ToDirection( sight.fAngleEndRad ) );
+			if ( extra.sector.wStartAngle == extra.sector.wEndAngle )
+			{
+				continue;
+			}
+		}
+		pInfo->specialSights.push_back( extra );
+	}
 }
 
 void CAIUnit::WarFogChanged()
@@ -2418,7 +2711,8 @@ void CAIUnit::SetInTankPit( CExistingObject *_pTankPit )
 	pTankPit = _pTankPit;
 	bVirtualTankPit = false;
 	bIsInTankPit = true;
-	ApplyStatsModifier( checked_cast<const NDb::SMechUnitRPGStats *>( pTankPit->GetStats() )->pInnerUnitBonus, true );
+	SetStatsModifier( NStatsModifierSource::TankPit,
+	                  checked_cast<const NDb::SMechUnitRPGStats *>( pTankPit->GetStats() )->pInnerUnitBonus );
 
 	if ( IsInTankPit() )
 	{
@@ -2448,9 +2742,10 @@ void CAIUnit::UpdateTankPitVisibility( const bool bVisibilityChanged, const bool
 
 void CAIUnit::SetOffTankPit()
 {
+	// The source can be removed even if the pit has already been destroyed.
+	RemoveStatsModifier( NStatsModifierSource::TankPit );
 	if ( IsValidObj( pTankPit ) )
 	{
-		ApplyStatsModifier( checked_cast<const NDb::SMechUnitRPGStats *>( pTankPit->GetStats() )->pInnerUnitBonus, false );
 		theStatObjs.DeleteInternalObjectInfo( pTankPit );
 	}
 	pTankPit = 0;
@@ -2677,8 +2972,13 @@ const float CAIUnit::GetCover() const
 	return GetStatsModifier()->cover.Get( 1.0f );
 }
 
-bool CAIUnit::IsSavedByCover() const
+bool CAIUnit::IsSavedByCover( const CExplosion *pExpl ) const
 {
+	// A cracked cover cannot reject this hit. Calls without a shell retain their original behavior.
+	if ( pExpl && NHitProtection::CracksCover( pExpl->GetShellStats(), *GetStats() ) )
+	{
+		return false;
+	}
 	RecordRandomCall();
 	return NRandom::Random( 0.0f, 1.0f ) >= GetCover();
 }
@@ -2717,7 +3017,7 @@ void CAIUnit::SetDirection( const uint16_t wDirection )
 {
 	CBasePathUnit::SetDirection( wDirection );
 
-	if ( GetVisionAngle() != 32768 )
+	if ( GetVisionAngle() != 32768 || HasSpecialSights() )
 	{
 		WarFogChanged();
 	}
@@ -2911,13 +3211,12 @@ void CAIUnit::UpdateEnableAblitiy( const int nAbility )
 
 const int CAIUnit::GetXPLevel()
 {
-	return 1 + theStatistics.GetXPLevel( GetPlayer(), GetReinforcementType() );
+	return 1 + transferredExperience.GetLevel( theStatistics.GetXPLevel( GetPlayer(), GetReinforcementType() ) );
 }
 
 const int CAIUnit::GetAbilityLevel()
 {
-	//return nAbilityLevel <= 0 ? 1 + theStatistics.GetAbilityLevel( GetPlayer(), GetReinforcementType() ) : nAbilityLevel;
-	return 1 + theStatistics.GetAbilityLevel( GetPlayer(), GetReinforcementType() );
+	return 1 + transferredExperience.GetLevel( theStatistics.GetAbilityLevel( GetPlayer(), GetReinforcementType() ) );
 }
 
 void CAIUnit::InitSpecialAbilities( int nFromLevel )
@@ -3161,6 +3460,15 @@ void CAIUnit::InitAbility( const NDb::EUnitSpecialAbility nAbility )
 			theExecutorContainer.Add( pEx );
 			pEx->RegisterOnEvents( &theExecutorContainer );
 			UpdateEnableAblitiy( nAbility );
+			const IAILogic *pAI = Singleton<IAILogic>();
+			const NDb::SAIGameConsts *pConsts = pAI ? pAI->GetAIConsts() : nullptr;
+			if ( pConsts && pConsts->bAutoEnableExactShot )
+			{
+				// Apply the default once through the normal toggle, including its UI update and saved state.
+				SExecutorEventParam par( EID_ABILITY_ACTIVATE_AUTOCAST, 0, GetUniqueId() );
+				CExecutorEventSpecialAbility event( par, nAbility );
+				pTheExecutorsContainer->RaiseEvent( event );
+			}
 		}
 		break;
 		case NDb::ABILITY_COVER_FIRE:
@@ -3170,11 +3478,7 @@ void CAIUnit::InitAbility( const NDb::EUnitSpecialAbility nAbility )
 		break;
 		case NDb::ABILITY_EXACT_BOMBING:
 		{ // It is just a stat bonus
-			const NDb::SUnitSpecialAblityDesc *pSA = GetUnitAbilityDesc( NDb::ABILITY_EXACT_BOMBING );
-			if ( pSA )
-			{
-				ApplyStatsModifier( pSA->pStatsBonus, true );
-			}
+			SetAbilityStatsModifier( NDb::ABILITY_EXACT_BOMBING, true );
 		}
 		break;
 		case NDb::ABILITY_SPY_MODE:
@@ -3192,11 +3496,7 @@ void CAIUnit::InitAbility( const NDb::EUnitSpecialAbility nAbility )
 		break;
 		case NDb::ABILITY_SKY_GUARD:
 		{ // It is just a stat bonus
-			const NDb::SUnitSpecialAblityDesc *pSA = GetUnitAbilityDesc( NDb::ABILITY_SKY_GUARD );
-			if ( pSA )
-			{
-				ApplyStatsModifier( pSA->pStatsBonus, true );
-			}
+			SetAbilityStatsModifier( NDb::ABILITY_SKY_GUARD, true );
 		}
 		break;
 		case NDb::ABILITY_MASTER_PILOT:
@@ -3207,11 +3507,7 @@ void CAIUnit::InitAbility( const NDb::EUnitSpecialAbility nAbility )
 		break;
 		case NDb::ABILITY_SURVIVAL:
 		{ // It is just a stat bonus
-			const NDb::SUnitSpecialAblityDesc *pSA = GetUnitAbilityDesc( NDb::ABILITY_SURVIVAL );
-			if ( pSA )
-			{
-				ApplyStatsModifier( pSA->pStatsBonus, true );
-			}
+			SetAbilityStatsModifier( NDb::ABILITY_SURVIVAL, true );
 		}
 		break;
 		case NDb::ABILITY_TANK_HUNTER:
@@ -3287,11 +3583,7 @@ void CAIUnit::SetHoldSector()
 		UnsetFollowState();
 		SetBehaviourMoving( SBehaviour::EMHoldPos );
 
-		const NDb::SUnitSpecialAblityDesc *pSA = GetUnitAbilityDesc( NDb::ABILITY_HOLD_SECTOR );
-		if ( pSA && pSA->pStatsBonus )
-		{
-			ApplyStatsModifier( pSA->pStatsBonus, true );
-		}
+		SetAbilityStatsModifier( NDb::ABILITY_HOLD_SECTOR, true );
 
 		CPtr<SAISpecialAbilityUpdate> pUpdate = new SAISpecialAbilityUpdate;
 		pUpdate->info.nAbilityType = NDb::ABILITY_HOLD_SECTOR;
@@ -3323,11 +3615,7 @@ void CAIUnit::ResetHoldSector()
 		SetVisionAngle( 32768 );
 		WarFogChanged();
 		SetBehaviourMoving( SBehaviour::EMRoaming );
-		const NDb::SUnitSpecialAblityDesc *pSA = GetUnitAbilityDesc( NDb::ABILITY_HOLD_SECTOR );
-		if ( pSA && pSA->pStatsBonus )
-		{
-			ApplyStatsModifier( pSA->pStatsBonus, false );
-		}
+		SetAbilityStatsModifier( NDb::ABILITY_HOLD_SECTOR, false );
 
 		CPtr<SAISpecialAbilityUpdate> pUpdate = new SAISpecialAbilityUpdate;
 		pUpdate->info.nAbilityType = NDb::ABILITY_HOLD_SECTOR;
@@ -3346,14 +3634,11 @@ void CAIUnit::SetTrackTargeting( bool bOn )
 	{
 		return;
 	}
-	const NDb::SUnitSpecialAblityDesc *pDesc = GetUnitAbilityDesc( NDb::ABILITY_TRACK_TARGETING );
-	if ( pDesc )
+	// Turning an ability off must also work if its descriptor is no longer available.
+	if ( !bOn || GetUnitAbilityDesc( NDb::ABILITY_TRACK_TARGETING ) )
 	{
 		bTargetingTrack = bOn;
-		if ( pDesc->pStatsBonus )
-		{
-			ApplyStatsModifier( pDesc->pStatsBonus, bOn );
-		}
+		SetAbilityStatsModifier( NDb::ABILITY_TRACK_TARGETING, bOn );
 
 		updater.AddUpdate(
 				CreateStatusUpdate( EUS_TRACK_TARGET, bTargetingTrack, 0.0f ), ACTION_NOTIFY_UPDATE_STATUS, this, -1 );
@@ -3364,15 +3649,11 @@ void CAIUnit::SetIgnoreAABBCoeff( const bool bIgnore )
 {
 	if ( bIgnoreAABBCoeff != bIgnore )
 	{
-		// Apply stat bonus
-		const NDb::SUnitSpecialAblityDesc *pDesc = GetUnitAbilityDesc( NDb::ABILITY_EXACT_SHOT );
-		if ( pDesc )
+		// Removal only needs the source key, including after losing access to the ability.
+		if ( !bIgnore || GetUnitAbilityDesc( NDb::ABILITY_EXACT_SHOT ) )
 		{
 			bIgnoreAABBCoeff = bIgnore;
-			if ( pDesc->pStatsBonus )
-			{
-				ApplyStatsModifier( pDesc->pStatsBonus, bIgnore );
-			}
+			SetAbilityStatsModifier( NDb::ABILITY_EXACT_SHOT, bIgnore );
 
 			updater.AddUpdate(
 					CreateStatusUpdate( EUS_TRACK_TARGET, bIgnoreAABBCoeff, 0.0f ), ACTION_NOTIFY_UPDATE_STATUS, this, -1 );
@@ -3573,8 +3854,7 @@ void CAIUnit::SetReinforcementType( const NDb::EReinforcementType eType )
 	// Change level stats bonus to the new type
 	if ( eReinforcementType != eType )
 	{
-		bool bOldRemoved = false;
-		bool bNewApplied = false;
+		RemoveStatsModifier( NStatsModifierSource::Experience );
 		const NDb::SAIGameConsts *pConsts = dynamic_cast<CAILogic *>( Singleton<IAILogic>() )->GetAIConsts();
 
 		for ( int i = 0; i < pConsts->common.expLevels.size(); ++i )
@@ -3585,9 +3865,9 @@ void CAIUnit::SetReinforcementType( const NDb::EReinforcementType eType )
 				continue;
 			}
 
-			if ( pLevels->eDBType == eReinforcementType && !bOldRemoved )
+			if ( pLevels->eDBType == eType )
 			{
-				int nXPLevel = GetScenarioTracker()->GetReinforcementXPLevel( player, eReinforcementType );
+				int nXPLevel = transferredExperience.GetLevel( GetScenarioTracker()->GetReinforcementXPLevel( player, eType ) );
 				nXPLevel = (std::min<int>)( pLevels->levels.size() - 1, nXPLevel );
 				if ( nXPLevel < 0 )
 				{
@@ -3595,27 +3875,17 @@ void CAIUnit::SetReinforcementType( const NDb::EReinforcementType eType )
 				}
 				if ( pLevels->levels[nXPLevel].pStatsBonus )
 				{
-					ApplyStatsModifier( pLevels->levels[nXPLevel].pStatsBonus, false );
-					bOldRemoved = true;
-				}
-			}
-			else if ( pLevels->eDBType == eType && !bNewApplied )
-			{
-				int nXPLevel = GetScenarioTracker()->GetReinforcementXPLevel( player, eType );
-				nXPLevel = (std::min<int>)( pLevels->levels.size() - 1, nXPLevel );
-				if ( nXPLevel < 0 )
-				{
-					continue;
-				}
-				if ( pLevels->levels[nXPLevel].pStatsBonus )
-				{
-					ApplyStatsModifier( pLevels->levels[nXPLevel].pStatsBonus, true );
-					bNewApplied = true;
+					SetStatsModifier( NStatsModifierSource::Experience, pLevels->levels[nXPLevel].pStatsBonus );
+					break;
 				}
 			}
 		}
 
 		eReinforcementType = eType;
+		if ( transferredExperience.IsTransferred() )
+		{
+			transferredExperience.Transfer( GetXPLevel() - 1, theStatistics.GetXPLevel( player, eType ) );
+		}
 	}
 }
 

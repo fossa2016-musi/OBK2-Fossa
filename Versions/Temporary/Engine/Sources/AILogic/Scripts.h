@@ -1,8 +1,11 @@
 
 #pragma once
 
+#include "ScriptCommandQueue.h"
 #include "Stats_B2_M1/DBMapInfo.h"
 #include "System/det_map.h"
+
+#include "AILogic_export.h"
 
 namespace NDb
 {
@@ -36,7 +39,7 @@ typedef det_map<int /*attackGroupID*/, int /*ExecutorID*/> CAttackGroup;
 class CScripts
 {
 public:
-	int operator&( IBinSaver &saver );
+	AILOGIC_EXPORT int operator&( IBinSaver &saver );
 
 private:
 	;
@@ -74,6 +77,7 @@ private:
 	//Script script;
 	CPtr<IScriptWrapper> pScript;
 	CPtr<IGlobeScriptHandler> pGlobeScriptHandler;
+	CScriptCommandQueue commandQueue;
 
 	// номер группы - юниты
 	static CScriptGroups groups;
@@ -82,8 +86,8 @@ private:
 	struct SReinforcementObject
 	{
 		ZDATA
-		SMapObjectInfo mapObject;
-		CDBPtr<SHPObjectRPGStats> pStats;
+		NDb::SMapObjectInfo mapObject;
+		CDBPtr<NDb::SHPObjectRPGStats> pStats;
 
 		ZEND int operator&( IBinSaver &f )
 		{
@@ -94,8 +98,8 @@ private:
 
 		SReinforcementObject() {}
 
-		SReinforcementObject( const SMapObjectInfo &_mapObject,
-		                      const SHPObjectRPGStats *_pStats /*, IScenarioUnit *_pScenarioUnit*/ )
+		SReinforcementObject( const NDb::SMapObjectInfo &_mapObject,
+		                      const NDb::SHPObjectRPGStats *_pStats /*, IScenarioUnit *_pScenarioUnit*/ )
 			: mapObject( _mapObject )
 			, pStats( _pStats ) /*, pScenarioUnit( _pScenarioUnit ) */
 		{
@@ -135,9 +139,9 @@ private:
 	// проставить новые линки подкреплению
 	void SetNewLinksToReinforcement( CReinfList *pReinf, det_map<int, int> *pOld2NewLinks );
 	//
-	bool CanLandWithShift( const SMapObjectInfo &mapObject, CVec2 *pvShift );
-	bool CanFormationLand( const SMapObjectInfo &mapObject, const CVec2 &vShift = VNULL2 );
-	bool CanUnitLand( const SMapObjectInfo &mapObject, const CVec2 &vShift = VNULL2 );
+	bool CanLandWithShift( const NDb::SMapObjectInfo &mapObject, CVec2 *pvShift );
+	bool CanFormationLand( const NDb::SMapObjectInfo &mapObject, const CVec2 &vShift = VNULL2 );
+	bool CanUnitLand( const NDb::SMapObjectInfo &mapObject, const CVec2 &vShift = VNULL2 );
 
 	void LandReinforcementWithoutLandCheck( CReinfList *pReinf, const CVec2 &vShift );
 	void LandSuspendedReiforcements();
@@ -146,6 +150,8 @@ private:
 	// return false if command is invalid
 	static bool ParseCommand( struct SAIUnitCmd *pCmd, Script &sctipt, bool bIDsAreScriptIDs );
 	static int ProcessCommand( struct lua_State *state, const bool bPlaceInQueue, const bool b2NdParamIsScriptID );
+	static int QueueCooperativeCommand( Script &script, bool bPlaceInQueue, bool bIDsAreScriptIDs );
+	void ExecuteQueuedCommand( SQueuedScriptCommand &queued );
 
 	//
 	struct ICheckObjects
@@ -173,23 +179,29 @@ private:
 	void RunScriptFromFile( const std::string &szScriptFileName );
 
 public:
-	~CScripts();
+	AILOGIC_EXPORT ~CScripts();
 	static void RegisterScriptForSaveLoad();
 
 	int GetScriptID( CUpdatableObj *pObj ) const;
 	void AddObjToScriptGroup( CUpdatableObj *pObj, const int nGroup );
-	void AddUnitToReinforcGroup( const SMapObjectInfo &mapObject,
+	void AddUnitToReinforcGroup( const NDb::SMapObjectInfo &mapObject,
 	                             const int nGroup,
-	                             const struct SHPObjectRPGStats *pStats /*, IScenarioUnit *pScenarioUnit */ );
+	                             const NDb::SHPObjectRPGStats *pStats /*, IScenarioUnit *pScenarioUnit */ );
 	// удалить все невалидные юниты в группе,
 	void DelInvalidUnits( const int scriptId );
 
 	void Init( const NDb::SMapInfo *pMapInfo );
-	void Clear();
+	AILOGIC_EXPORT void Clear();
 	void InitAreas( const NDb::SScriptArea scriptAreas[], const int nLen );
 	void Load( const std::string &szScriptFileName, const NDb::SAIGameConsts *pConsts );
 
-	void Segment();
+	AILOGIC_EXPORT void Segment();
+
+	void SerializeCommandQueue( IBinSaver &saver )
+	{
+		// Light COOP checksums need pending orders even when the rest of Lua is omitted.
+		saver.Add( 20, &commandQueue );
+	}
 
 	void CallScriptFunction( const char *pszCommand );
 
@@ -265,15 +277,15 @@ public:
 	static int Loose( struct lua_State *state );
 	//
 	// params: <command> <script group id> <necessary command parameters>; returns: none;
-	static int GiveCommand( struct lua_State *state );
+	AILOGIC_EXPORT static int GiveCommand( struct lua_State *state );
 
 	// params: <command> <script group id> <necessary command parameters>; returns: none;
-	static int GiveQCommand( struct lua_State *state );
+	AILOGIC_EXPORT static int GiveQCommand( struct lua_State *state );
 
 	// params: <command> <unit unique ID> <necessary command parameters>; returns: none;
-	static int GiveUnitCommand( struct lua_State *state );
+	AILOGIC_EXPORT static int GiveUnitCommand( struct lua_State *state );
 	// params: <command> <unit unique ID> <necessary command parameters>; returns: none;
-	static int GiveUnitQCommand( struct lua_State *state );
+	AILOGIC_EXPORT static int GiveUnitQCommand( struct lua_State *state );
 
 	// params: none; returns: none;
 	static int ShowActiveScripts( struct lua_State *state );
@@ -332,6 +344,9 @@ public:
 
 	// params: <number of objective> <new value of objective>; returns: none;
 	static int ObjectiveChanged( struct lua_State *state );
+	// Pin/unpin an objective notification and replace its UTF-8 postfix independently of objective state.
+	AILOGIC_EXPORT static int KeepObjectiveNotified( struct lua_State *state );
+	AILOGIC_EXPORT static int UpdateObjectiveNotification( struct lua_State *state );
 
 	// params: <script id of unit>; returns: <number of primary ammo> <number of secondary ammo>
 	static int GetNAmmo( struct lua_State *state );
@@ -492,7 +507,7 @@ public:
 
 	static int GameMesage( struct lua_State *pState );
 	//static int AddChatMessage( struct lua_State *pState );
-	static int WaitForGroupInArea( struct lua_State *pState );
+	AILOGIC_EXPORT static int WaitForGroupInArea( struct lua_State *pState );
 
 	// params: <player no> <reinforcement type number> <amount of xp>; returns: none
 	static int GiveXPToReinforcement( struct lua_State *pState );
@@ -533,7 +548,7 @@ public:
 	static int IsImmobilized( struct lua_State *pState );
 	static int EnablePlayerReinforcement( struct lua_State *pState );
 	static int EnablePlayerSuperWeapon( struct lua_State *pState );
-	static int GiveReinforcementCalls( struct lua_State *pState );
+	AILOGIC_EXPORT static int GiveReinforcementCalls( struct lua_State *pState );
 	static int RemoveAllUnitsTmp( struct lua_State *pState );
 	static int ReturnAllUnits( struct lua_State *pState );
 	// debug

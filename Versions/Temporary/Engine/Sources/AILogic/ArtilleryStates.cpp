@@ -7,6 +7,7 @@
 #include "Aviation.h"
 #include "Commands.h"
 #include "Common_RTS_AI/StaticMapHeights.h"
+#include "CommonStates.h"
 #include "ExecutorContainer.h"
 #include "FeedbackSystem.h"
 #include "Formation.h"
@@ -83,7 +84,8 @@ bool CArtilleryStatesFactory::CanCommandBeExecuted( CAICommand *pCommand )
 	         cmdType == ACTION_COMMAND_MOVE_TO_GRID || cmdType == ACTION_COMMAND_WAIT ||
 	         cmdType == ACTION_COMMAND_UNLOAD || cmdType == ACTION_MOVE_ONBOARD_ATTACK_UNIT ||
 	         cmdType == ACTION_COMMAND_COUNTER_FIRE || cmdType == ACTION_COMMAND_EXACT_SHOT ||
-	         cmdType == ACTION_COMMAND_HOLD_SECTOR || cmdType == ACTION_COMMAND_SUPPORT_FIRE );
+	         cmdType == ACTION_COMMAND_HOLD_SECTOR || cmdType == ACTION_COMMAND_SUPPORT_FIRE ||
+	         cmdType == ACTION_COMMAND_USE_SPYGLASS );
 }
 
 IUnitState *CArtilleryStatesFactory::ProduceState( class CQueueUnit *pObj, CAICommand *pCommand )
@@ -97,6 +99,9 @@ IUnitState *CArtilleryStatesFactory::ProduceState( class CQueueUnit *pObj, CAICo
 
 	switch ( cmd.nCmdType )
 	{
+		case ACTION_COMMAND_USE_SPYGLASS:
+			pResult = new CMechUseSpyglassState( pArtillery, cmd.vPos );
+			break;
 		case ACTION_COMMAND_MECH_ENTER:
 		case ACTION_MOVE_MECH_ENTER_NOW:
 		{
@@ -267,7 +272,8 @@ IUnitState *CArtilleryStatesFactory::ProduceState( class CQueueUnit *pObj, CAICo
 						}
 						else
 						{
-							pResult = CMechAttackUnitState::Instance( pArtillery, pTarget, cmd.fNumber == 0, bSwarmAttack );
+							pResult = CMechAttackUnitState::Instance(
+									pArtillery, pTarget, cmd.fNumber == 0, bSwarmAttack, pCommand->IsStationaryAutoAttack() );
 						}
 					}
 					else if ( pTarget->GetStats()->IsAviation() )
@@ -796,6 +802,79 @@ CArtilleryBombardmentState::CArtilleryBombardmentState( CAIUnit *_pUnit,
 	}
 }
 
+IUnitState *CArtilleryBombardmentState::InstanceForSalvo( CAIUnit *pUnit, const CVec2 &point )
+{
+	CArtilleryBombardmentState *pState = new CArtilleryBombardmentState( pUnit, point, 1, false );
+	if ( CBasicGun *pFirstGun = pUnit->GetFirstArtilleryGun() )
+	{
+		// Mod launchers can use GRENADE or HOWITZER trajectories. Keep the selected
+		// artillery shell's projectile, trajectory and damage type, including its authored aiming.
+		const auto &shell = pFirstGun->GetShell();
+		for ( int i = 0; i < pUnit->GetNGuns(); ++i )
+		{
+			CBasicGun *pGun = pUnit->GetGun( i );
+			if ( pGun->GetShell().pvisProjectile == shell.pvisProjectile &&
+			     pGun->GetShell().etrajectory == shell.etrajectory && pGun->GetShell().eDamageType == shell.eDamageType &&
+			     pGun->GetNAmmo() > 0 && pGun->CanShootToPointWOMove( point, 0.0f ) )
+			{
+				pState->salvoGuns.push_back( pGun );
+			}
+		}
+		// A single original launcher retains the original bombardment lifecycle.
+		if ( pState->salvoGuns.size() == 1 && pState->salvoGuns.front() == pFirstGun )
+		{
+			pState->salvoGuns.clear();
+		}
+	}
+	return pState;
+}
+
+bool CArtilleryBombardmentState::IsSalvoBursting() const
+{
+	for ( const auto &pGun : salvoGuns )
+	{
+		if ( pGun->IsBursting() )
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void CArtilleryBombardmentState::SegmentSalvo()
+{
+	if ( bStop && !IsSalvoBursting() )
+	{
+		TryInterruptState( 0 );
+	}
+	else if ( pUnit->CanShoot() )
+	{
+		if ( !bBurstStarted )
+		{
+			bBurstStarted = true;
+			for ( const auto &pGun : salvoGuns )
+			{
+				if ( pGun->GetNAmmo() > 0 && pGun->CanShootToPointWOMove( point, 0.0f ) )
+				{
+					// Each launcher keeps its own aim time; do not restart linked barrels twice.
+					pGun->StartPointBurst( point, true, false );
+				}
+			}
+		}
+		else
+		{
+			for ( const auto &pGun : salvoGuns )
+			{
+				if ( pGun->IsFiring() )
+				{
+					return;
+				}
+			}
+			TryInterruptState( 0 );
+		}
+	}
+}
+
 bool CArtilleryBombardmentState::IsFlamethrowerGun( const CBasicGun *pGun ) const
 {
 	return pGun && pGun->GetShell().etrajectory == NDb::SWeaponRPGStats::SShell::TRAJECTORY_FLAME_THROWER;
@@ -808,7 +887,7 @@ CBasicGun *CArtilleryBombardmentState::ChoosePointFireGun( bool *pCanShootWOMove
 
 	if ( !bFlamethrowerOnly )
 	{
-		CBasicGun *pGun = pUnit->GetFirstArtilleryGun();
+		CBasicGun *pGun = salvoGuns.empty() ? pUnit->GetFirstArtilleryGun() : salvoGuns.front().GetPtr();
 		if ( !pGun )
 		{
 			return 0;
@@ -941,8 +1020,8 @@ void CArtilleryBombardmentState::Segment()
 					{
 						if ( pUnit->IsInTankPit() )
 						{
-							theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ),
-							                                 pUnit );
+							// Leaving cover is an internal movement prerequisite, independent of ability availability.
+							theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), pUnit );
 							return;
 						}
 						eState = EABS_TURNING;
@@ -991,6 +1070,11 @@ void CArtilleryBombardmentState::Segment()
 
 				break;
 			case EABS_FIRING:
+				if ( !salvoGuns.empty() )
+				{
+					SegmentSalvo();
+					break;
+				}
 				if ( bFlamethrowerOnly )
 				{
 					if ( bStop && !IsAnyFlamethrowerGunBursting() )
@@ -1066,6 +1150,21 @@ void CArtilleryBombardmentState::Segment()
 
 ETryStateInterruptResult CArtilleryBombardmentState::TryInterruptState( CAICommand *pCommand )
 {
+	if ( !salvoGuns.empty() )
+	{
+		if ( pCommand == 0 || !IsSalvoBursting() )
+		{
+			for ( const auto &pGun : salvoGuns )
+			{
+				pGun->StopFire();
+			}
+			pUnit->SetCommandFinished();
+			return TSIR_YES_IMMIDIATELY;
+		}
+		bStop = true;
+		return TSIR_YES_WAIT;
+	}
+
 	if ( bFlamethrowerOnly )
 	{
 		if ( pCommand == 0 || !IsAnyFlamethrowerGunBursting() )
@@ -1142,18 +1241,25 @@ CArtilleryRangeAreaState::CArtilleryRangeAreaState( CAIUnit *_pUnit, const CVec2
 			theFeedBackSystem.AddFeedbackAndForget( pUnit->GetUniqueID(), pUnit->GetCenterPlain(), EFB_NO_AMMO, -1 );
 		}
 
+		bFinish = true;
 		pUnit->SetCommandFinished();
 	}
 
 	if ( bNeedTurn && !pUnit->CheckTurn( 1.0f, point - pUnit->GetCenterPlain(), false, false ) )
 	{
 		pUnit->SendAcknowledgement( ACK_NEGATIVE, true );
+		bFinish = true;
 		pUnit->SetCommandFinished();
 	}
 
 	// Determine search circle radius
 	const NDb::SUnitSpecialAblityDesc *pSA = pUnit->GetUnitAbilityDesc( NDb::ABILITY_ZEROING_IN );
 	fSearchRadius = pSA ? pSA->fParameter : SConsts::RANGED_AREA_RADIUS;
+	if ( !bFinish )
+	{
+		// The configured bonus lasts for the ranging state, including its subsequent aimed shots.
+		pUnit->SetAbilityStatsModifier( NDb::ABILITY_ZEROING_IN, true );
+	}
 }
 
 void CArtilleryRangeAreaState::CheckArea()
@@ -1220,8 +1326,7 @@ void CArtilleryRangeAreaState::Segment()
 					case ERAS_TURNING:
 						if ( pUnit->IsInTankPit() )
 						{
-							theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ),
-							                                 pUnit );
+							theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), pUnit );
 							return;
 						}
 
@@ -1310,6 +1415,7 @@ void CArtilleryRangeAreaState::Segment()
 
 void CArtilleryRangeAreaState::FinishCommand()
 {
+	pUnit->SetAbilityStatsModifier( NDb::ABILITY_ZEROING_IN, false );
 	if ( IsValid( pGun ) )
 	{
 		pGun->StopFire();
@@ -1715,8 +1821,7 @@ void CArtilleryAttackState::Segment()
 							{
 								if ( pArtillery->IsInTankPit() )
 								{
-									theGroupLogic.InsertUnitCommand(
-											SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ), pArtillery );
+									theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), pArtillery );
 									return;
 								}
 								updater.AddUpdate(
@@ -1915,8 +2020,7 @@ void CArtilleryAttackCommonStatObjState::Segment()
 							{
 								if ( pArtillery->IsInTankPit() )
 								{
-									theGroupLogic.InsertUnitCommand(
-											SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ), pArtillery );
+									theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), pArtillery );
 									return;
 								}
 								eState = EAS_ROTATING;

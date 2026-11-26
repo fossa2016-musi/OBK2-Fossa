@@ -2,6 +2,7 @@
 
 #include "Bound.h"
 #include "MemObject.h"
+#include "Misc/DetMath.h"
 #include "PolyUtils.h"
 #include "Transform.h"
 
@@ -271,15 +272,18 @@ void CMemObject::CreatePolygone( const std::vector<CVec2> &points, float fZ )
 		}
 		if ( bRemoved )
 		{
-			std::list<SMOTessPoint>::iterator iPrev, iPrev2;
-			iPrev = poly.end();
-			iPrev--;
-			iPrev2 = iPrev;
-			iPrev2--;
-			for ( std::list<SMOTessPoint>::iterator i = poly.begin(); i != poly.end(); iPrev2 = iPrev, iPrev = i, ++i )
+			// A fresh pair, the erase above having invalidated the outer
+			// iPrev; they were called iPrev and iPrev2 as well, which read as
+			// though the loop carried on with the same iterators.
+			std::list<SMOTessPoint>::iterator iBack, iBack2;
+			iBack = poly.end();
+			iBack--;
+			iBack2 = iBack;
+			iBack2--;
+			for ( std::list<SMOTessPoint>::iterator i = poly.begin(); i != poly.end(); iBack2 = iBack, iBack = i, ++i )
 			{
-				SMOTessPoint &temp = *iPrev;
-				const SMOTessPoint &prev = *iPrev2;
+				SMOTessPoint &temp = *iBack;
+				const SMOTessPoint &prev = *iBack2;
 				const SMOTessPoint &next = *i;
 
 				CVec3 vPrev( prev.vPoint.x, prev.vPoint.y, 0 );
@@ -312,7 +316,7 @@ void CMemObject::CreateCylinder( const CVec3 &ptStart, const CVec3 &ptEnd, float
 	const float fStep = FP_PI2 / nSubs + 0.001;
 	for ( float fA = fStep; fA < FP_PI2; fA += fStep )
 	{
-		base.push_back( CVec3( fRadius * cos( fA ), 0, fRadius * sin( fA ) ) );
+		base.push_back( CVec3( fRadius * NDetMath::Cos( fA ), 0, fRadius * NDetMath::Sin( fA ) ) );
 	}
 	for ( int i = base.size() - 1; i >= 0; --i )
 	{

@@ -17,9 +17,11 @@
 #include "Common_RTS_AI/TerraAIObserver.h"
 #include "Cursor.h"
 #include "DBSceneConsts.h"
+#include "DebugTools/DebugInfoManagerInternal.h"
 #include "FullScreenFader.h"
 #include "Image/Targa.h"
 #include "Main/GameTimer.h"
+#include "Misc/DetMath.h"
 #include "Misc/StrProc.h"
 #include "port/time.h"
 #include "SceneHoldQueue.h"
@@ -300,8 +302,88 @@ void CScene::SwitchScene( const EScene _eScene )
 	}
 }
 
+static void ShowModelBoxes( SSceneData *pData, bool bShow )
+{
+	for ( const auto &object : pData->visObjects )
+	{
+		if ( SModelVisObjDesc *pModel = dynamic_cast_ptr<SModelVisObjDesc *>( object.second ) )
+		{
+			if ( bShow )
+			{
+				pModel->UpdateBBPolyLine( pData->GetGScene() );
+			}
+			else
+			{
+				pModel->pBBPolyLine = 0;
+			}
+		}
+	}
+}
+
+void CScene::SetLiveMultiplayer( bool bLive )
+{
+	if ( bLive == bLiveMultiplayer )
+	{
+		return;
+	}
+	bLiveMultiplayer = bLive;
+	// Nothing queued by the last world should be drawn by its successor.
+	if ( auto *pDebug = static_cast<CDebugInfoManager *>( DebugInfoManager() ) )
+	{
+		pDebug->Reset();
+	}
+	if ( !bLive )
+	{
+		return;
+	}
+
+	// A binding can already be active in a scene retained from before the match.
+	debugInfoObjects.clear();
+	NGScene::SetWireframe( false );
+	NGlobal::SetVar( "gfx_draw_mip", 0 );
+	for ( const CObj<SSceneData> &pData : data )
+	{
+		if ( !pData )
+		{
+			continue;
+		}
+		pData->eAIGeomMode = SSceneData::EAI_GEOM_NONE;
+		pData->vAIMapMeshes.clear();
+		pData->terrainGrid.clear();
+		pData->polylines.clear();
+		pData->showModes.clear();
+		pData->showModes[SCENE_SHOW_UI] = true;
+		pData->showModes[SCENE_SHOW_TERRAIN] = true;
+		pData->showModes[SCENE_SHOW_SHADOWS] = NGlobal::GetVar( "gfx_noshadows", 0 ) == 0;
+		if ( pData->bEnableStatistics )
+		{
+			pData->bEnableStatistics = false;
+			NGlobal::ProcessCommand( L"Stats 0" );
+		}
+		if ( NGScene::IGameView *pView = pData->GetGScene() )
+		{
+			pView->SetRenderMode( NGScene::SRM_BEST );
+		}
+		ShowModelBoxes( pData, false );
+		if ( pData->pTerraManager )
+		{
+			pData->pTerraManager->HideTerrain( false );
+			ITerraAIObserver *pObserver = pData->pTerraManager->GetAIObserver();
+			if ( pObserver && pObserver->IsPassabilityOn() )
+			{
+				pObserver->ToggleShowPassability();
+			}
+		}
+	}
+}
+
 bool CScene::ToggleShow( ESceneShow eShow )
 {
+	if ( bLiveMultiplayer && ( eShow == SCENE_SHOW_BBOXES || eShow == SCENE_SHOW_AI_GEOM || eShow == SCENE_SHOW_AI_GRID ||
+	                           eShow == SCENE_SHOW_PASS_MARKERS ) )
+	{
+		return false;
+	}
 	data[eScene]->showModes[eShow] = !data[eScene]->showModes[eShow];
 	switch ( eShow )
 	{
@@ -322,22 +404,7 @@ bool CScene::ToggleShow( ESceneShow eShow )
 		//
 		case SCENE_SHOW_BBOXES:
 		{
-			for ( SSceneData::CVisObjectsMap::iterator it = data[eScene]->visObjects.begin();
-			      it != data[eScene]->visObjects.end();
-			      ++it )
-			{
-				if ( SModelVisObjDesc *pVOD = dynamic_cast_ptr<SModelVisObjDesc *>( it->second ) )
-				{
-					if ( data[eScene]->showModes[eShow] )
-					{
-						pVOD->UpdateBBPolyLine( data[eScene]->GetGScene() );
-					}
-					else
-					{
-						pVOD->pBBPolyLine = 0;
-					}
-				}
-			}
+			ShowModelBoxes( data[eScene], data[eScene]->showModes[eShow] );
 		}
 		break;
 		//
@@ -469,7 +536,7 @@ static void CalcOrthographicScreenSize( float *pfSizeX, float *pfSizeY, float fS
 	float fDist, fYaw, fPitch;
 	Camera()->GetPlacement( &fDist, &fPitch, &fYaw );
 	const float fFOV = Camera()->GetFOV();
-	*pfSizeX = 2.0f * fDist * tan( ToRadian( fFOV ) * 0.5f );
+	*pfSizeX = 2.0f * fDist * std::tan( ToRadian( fFOV ) * 0.5f );
 	*pfSizeY = fScreenSizeY / fScreenSizeX * ( *pfSizeX );
 }
 
@@ -479,7 +546,7 @@ static void CalcGammaRamp2Bounded( NGfx::SPixel8888 *pRamp, float fBrightness, f
 	// calculate equation params for Y = A*X + B
 	// contrast: a*x + b
 	// если contrast < 0, то a = 1/a (наклон <45 градусов)
-	float fA = 1.0f + 4.0f * fabs( fContrast );
+	float fA = 1.0f + 4.0f * std::fabs( fContrast );
 	if ( fContrast < 0 )
 	{
 		fA = 1.0f / fA;
@@ -500,12 +567,15 @@ static void CalcGammaRamp2Bounded( NGfx::SPixel8888 *pRamp, float fBrightness, f
 	for ( int i = 0; i < 256; ++i )
 	{
 		float fVal = float( i ) / 255.0f;
-		float fGammaValue = pow( fVal, fPower );
+		float fGammaValue = NDetMath::Pow( fVal, fPower );
 		float fContrastValue = Clamp( fA * fGammaValue + fB, 0.0f, 1.0f );
 		float fResult = Clamp( fContrastValue + fBrightness, 0.0f, 1.0f );
-		pRamp[i].r = fResult * 255.0f;
-		pRamp[i].g = fResult * 255.0f;
-		pRamp[i].b = fResult * 255.0f;
+		// rounded, where truncation took some levels one down with every
+		// setting at its default (i / 255 * 255 can come out just under i)
+		const uint8_t nLevel = static_cast<uint8_t>( Float2Int( fResult * 255.0f ) );
+		pRamp[i].r = nLevel;
+		pRamp[i].g = nLevel;
+		pRamp[i].b = nLevel;
 	}
 }
 
@@ -529,9 +599,12 @@ inline void CalcGammaRamp( NGfx::SPixel8888 *pRamp, float fBrightness, float fCo
 
 void CScene::Draw( NGScene::CRTPtr *pTargetTexture )
 {
-	static float s_fLastGamma = NGamma::s_fGamma;
-	static float s_fLastContrast = NGamma::s_fContrast;
-	static float s_fLastBrightness = NGamma::s_fBrightness;
+	// -1 is outside the 0..1 the options screen sets, so the first frame always
+	// builds the ramp. Starting from the current values, as this did, meant
+	// settings loaded from the profile were never applied until changed again.
+	static float s_fLastGamma = -1;
+	static float s_fLastContrast = -1;
+	static float s_fLastBrightness = -1;
 	//
 	if ( NGamma::s_fGamma != s_fLastGamma || NGamma::s_fContrast != s_fLastContrast ||
 	     NGamma::s_fBrightness != s_fLastBrightness )
@@ -823,7 +896,7 @@ void CScene::Draw( NGScene::CRTPtr *pTargetTexture )
 
 		//
 		static NTimer::STime timeLastDrawPassability = 0;
-		if ( DoesTerraManagerExist() )
+		if ( !bLiveMultiplayer && DoesTerraManagerExist() )
 		{
 			if ( ITerraAIObserver *pObserver = GetTerraManager()->GetAIObserver() )
 			{
@@ -939,8 +1012,8 @@ void CScene::OnSerialize( IBinSaver &saver )
 static void CalcBigRect( CTRect<float> *pRect, float fCameraYaw, float fMapSizeX, float fMapSizeY )
 {
 	const float fAngle = -ToRadian( fCameraYaw );
-	const float fSin = sin( fAngle );
-	const float fCos = cos( fAngle );
+	const float fSin = NDetMath::Sin( fAngle );
+	const float fCos = NDetMath::Cos( fAngle );
 	//
 	CVec2 v1( 0, fMapSizeY );
 	CVec2 v2( fMapSizeX, 0 );
@@ -973,8 +1046,8 @@ static void CalcIterationParams( CVec3 *pvStart,
                                  const CTRect<float> &rcRect )
 {
 	const float fAngle = -ToRadian( fCameraYaw );
-	const float fSin = sin( fAngle );
-	const float fCos = cos( fAngle );
+	const float fSin = NDetMath::Sin( fAngle );
+	const float fCos = NDetMath::Cos( fAngle );
 	const CVec3 vAxisX( fCos, fSin, 0 );
 	const CVec3 vAxisY( -fSin, fCos, 0 );
 	pvStart->Set( rcRect.minx * vAxisX.x + rcRect.maxy * vAxisX.y, rcRect.minx * vAxisY.x + rcRect.maxy * vAxisY.y, 0 );
@@ -1025,7 +1098,8 @@ bool CScene::MakeMapShot( const SGameMessage &msg )
 	//
 	while ( ToggleShow( SCENE_SHOW_UI ) != false )
 		;
-	//
+	// Live multiplayer screenshots must render the player's current fog, just like an ordinary frame.
+	if ( !bLiveMultiplayer )
 	{
 		CArray2D<uint8_t> whiteWarFog;
 		whiteWarFog.SetSizes( 1, 1 );
@@ -1134,6 +1208,10 @@ bool CScene::MakeMapShot( const SGameMessage &msg )
 
 bool CScene::ToggleAIGeometryMode()
 {
+	if ( bLiveMultiplayer )
+	{
+		return false;
+	}
 	int nMode = data[eScene]->eAIGeomMode;
 	if ( nMode == SSceneData::EAI_GEOM_NONE )
 	{
@@ -1373,7 +1451,7 @@ static void CmdSetPWLMapshotCamera( const std::string &szID, const std::vector<s
 	}
 	//
 	const float fYaw = paramsSet.empty() ? 0 : NStr::ToFloat( NStr::ToMBCS( paramsSet[0] ) );
-	const float fPitch = ToDegree( asin( 3.0f / 4.0f ) );
+	const float fPitch = ToDegree( NDetMath::ASin( 3.0f / 4.0f ) );
 	float fOldDist, fOldPitch, fOldYaw;
 	Camera()->GetPlacement( &fOldDist, &fOldPitch, &fOldYaw );
 	Camera()->SetPlacement( fOldDist, fPitch, fYaw );

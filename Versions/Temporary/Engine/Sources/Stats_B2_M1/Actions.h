@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AITypes.h"
+#include "WeaponReloadInfo.h"
 
 #include <cstdint>
 
@@ -118,11 +119,13 @@ struct SAINotifyRPGStats : public SSuspendedUpdate
 		ZDATA
 		CDBPtr<NDb::SWeaponRPGStats> pStats;
 		int nAmmo = {};
+		SWeaponReloadInfo reload;
 
 		ZEND int operator&( IBinSaver &f )
 		{
 			f.Add( 2, &pStats );
 			f.Add( 3, &nAmmo );
+			f.Add( 4, &reload );
 			return 0;
 		}
 	};
@@ -134,6 +137,8 @@ struct SAINotifyRPGStats : public SSuspendedUpdate
 					NTimer::STime time = {};
 	std::vector<SWeaponAmmo> ammo;
 	int nSupply = {};
+	// Multiplayer rank belongs to the unit after a donation; -1 keeps the campaign's leader display.
+	int nExpLevel = -1;
 
 	ZEND int operator&( IBinSaver &f )
 	{
@@ -143,6 +148,7 @@ struct SAINotifyRPGStats : public SSuspendedUpdate
 		f.Add( 6, &time );
 		f.Add( 7, &ammo );
 		f.Add( 8, &nSupply );
+		f.Add( 9, &nExpLevel );
 		return 0;
 	}
 

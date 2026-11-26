@@ -1,6 +1,7 @@
 #include "stdafx.h"
 
 #include "3Dmotor/GAnimation.hpp"
+#include "AILogic/ScenarioTracker.h"
 #include "ClientAckManager.h"
 #include "Input/Bind.h"
 #include "Main/GameTimer.h"
@@ -51,6 +52,18 @@ bool CMOUnit::CreateSceneObject( const int nUniqueID,
 	return true;
 }
 
+std::vector<SWeaponReloadInfo> CMOUnit::GetWeaponReloads( const NDb::SWeaponRPGStats *pWeapon ) const
+{
+	for ( const SAmmo &ammo : ammos )
+	{
+		if ( ammo.pWeapon == pWeapon )
+		{
+			return ammo.reloads;
+		}
+	}
+	return {};
+}
+
 void CMOUnit::GetStatus( SObjectStatus *pStatus ) const
 {
 	IMOUnit::GetStatus( pStatus );
@@ -71,6 +84,11 @@ bool CMOUnit::Create( const int nUniqueID,
                       bool bInEditor )
 {
 	const SAINewUnitUpdate *pUpdate = checked_cast<const SAINewUnitUpdate *>( _pUpdate );
+	// Set the gain before derived Create methods can attach idle or movement loops.
+	if ( pUpdate->fMovementSoundVolume >= 0.0f )
+	{
+		UpdateMovementSound( pUpdate->info, pUpdate->fMovementSoundVolume );
+	}
 	SetStats( checked_cast_ptr<const NDb::SUnitBaseRPGStats *>( pUpdate->info.pStats ) );
 	if ( GetStatsLocal()->GetActions() )
 	{
@@ -206,6 +224,12 @@ void CMOUnit::GetDisabledActions( CUserActions *pActions, EActionsType eActions 
 IClientUpdatableProcess *
 CMOUnit::AIUpdateRPGStats( const SAINotifyRPGStats &stats, struct IClientAckManager *pAckManager, NDb::ESeason eSeason )
 {
+	if ( stats.nExpLevel >= 0 && nLevel != stats.nExpLevel )
+	{
+		// Use the simulated unit's retained level rather than its new owner's reinforcement level.
+		SetUnitLevel( stats.nExpLevel, bShowUnitRank );
+		UpdateIcons();
+	}
 	// Ammo
 	nSupply = stats.nSupply;
 
@@ -223,6 +247,7 @@ CMOUnit::AIUpdateRPGStats( const SAINotifyRPGStats &stats, struct IClientAckMana
 			ammo.pWeapon = updateAmmo.pStats;
 			ammo.nWeaponCount = 1;
 			ammo.nAmmo = updateAmmo.nAmmo;
+			ammo.reloads.push_back( updateAmmo.reload );
 			ammos.push_back( ammo );
 		}
 		else
@@ -230,6 +255,7 @@ CMOUnit::AIUpdateRPGStats( const SAINotifyRPGStats &stats, struct IClientAckMana
 			SAmmo &ammo = *iAmmo;
 			++ammo.nWeaponCount;
 			ammo.nAmmo += updateAmmo.nAmmo;
+			ammo.reloads.push_back( updateAmmo.reload );
 		}
 	}
 
@@ -266,7 +292,7 @@ bool CMOUnit::AIUpdateSpecialAbility( const struct SAISpecialAbilityUpdate &upda
 	SAbilityInfo &info = pos->second;
 
 	bool bResult = true;
-	if ( fabs( info.fParam = update.info.fCurValue ) < MIN_DIFFERENCE &&
+	if ( std::fabs( info.fParam = update.info.fCurValue ) < MIN_DIFFERENCE &&
 	     info.abilityState.dwStateValue == update.info.state.dwStateValue )
 	{
 		bResult = false;
@@ -540,7 +566,9 @@ void CMOUnit::SetUnitLevel( int _nLevel, bool _bShowUnitRank )
 	nLevel = _nLevel;
 	bShowUnitRank = true; //_bShowUnitRank;
 #ifndef _FINALRELEASE
-	if ( NGlobal::GetVar( "debug_unit_levels", 0 ) != 0 )
+	// This level selects available player commands as well as the unit's rank icon.
+	const IAIScenarioTracker *pTracker = Singleton<IAIScenarioTracker>();
+	if ( ( !pTracker || !pTracker->GetValidatePlayerReinforcements() ) && NGlobal::GetVar( "debug_unit_levels", 0 ) != 0 )
 	{
 		nLevel = 3;
 	}

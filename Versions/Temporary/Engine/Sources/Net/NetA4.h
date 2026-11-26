@@ -67,8 +67,13 @@ private:
 		SClientAddressInfo addrInfo;
 		CAckTracker acks;
 		CStreamTracker data;
+		CMemoryStream incomingPacket;
+		int nIncomingPacketSize = -1;
+		bool bInvalidFrame = false;
 		bool bTryShortcut;
 		float fTimeToSendData;
+		bool bReceiveBundles = false;
+		bool bSendBundles = false;
 
 		SPeer()
 			: fTimeToSendData( 0.0f )
@@ -104,13 +109,14 @@ private:
 
 	void ProcessIncomingMessages();
 	void ProcessLogin( const CNodeAddress &addr, CBitStream &bits );
-	void ProcessNormal( const CNodeAddress &addr, CBitStream &bits );
+	void ProcessNormal( const CNodeAddress &addr, CBitStream &bits, int nSize, bool bBundled = false );
 	void AddOutputMessage( EMessage msg,
 	                       CP2PTracker::UCID _from,
 	                       CMemoryStream &data,
 	                       const std::vector<CP2PTracker::UCID> &received );
 
 	void PollMessages( SPeer *pPeer );
+	void RejectFrame( SPeer *pPeer );
 	void ProcessP2PMessages();
 
 	//
@@ -207,6 +213,8 @@ public:
 
 	const std::string GetIP( const int nClientID ) override;
 	const int GetPort( const int nClientID ) override;
+	void SetPeerTransport( int nClientID, bool bReceiveBundles, bool bSendBundles ) override;
+	bool TryGetPeerAddress( int nClientID, CNodeAddress *pAddress ) const override;
 
 	void PauseNet() override;
 	void UnpauseNet() override;

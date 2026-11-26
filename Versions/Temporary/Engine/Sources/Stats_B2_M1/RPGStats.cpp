@@ -1618,6 +1618,12 @@ void SWeaponRPGStats::SShell::ReportMetaInfo( const std::string &szAddName, uint
 	NMetaInfo::ReportMetaInfo( szAddName + "RelaxTime", (uint8_t*)&fRelaxTime - pThis, sizeof(fRelaxTime), NTypeDef::TYPE_TYPE_FLOAT );
 	NMetaInfo::ReportMetaInfo( szAddName + "visProjectile", (uint8_t*)&pvisProjectile - pThis, sizeof(pvisProjectile), NTypeDef::TYPE_TYPE_REF );
 	NMetaInfo::ReportMetaInfo( szAddName + "MissleParams", (uint8_t*)&pMissleParams - pThis, sizeof(pMissleParams), NTypeDef::TYPE_TYPE_REF );
+	NMetaInfo::ReportMetaInfo( szAddName + "AABBCrackBase", (uint8_t*)&fAABBCrackBase - pThis, sizeof(fAABBCrackBase), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( szAddName + "AABBCrackRandom", (uint8_t*)&fAABBCrackRandom - pThis, sizeof(fAABBCrackRandom), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( szAddName + "CoverCrackBase", (uint8_t*)&fCoverCrackBase - pThis, sizeof(fCoverCrackBase), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( szAddName + "CoverCrackRandom", (uint8_t*)&fCoverCrackRandom - pThis, sizeof(fCoverCrackRandom), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( szAddName + "AreaCrackingBase", (uint8_t*)&fAreaCrackingBase - pThis, sizeof(fAreaCrackingBase), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( szAddName + "AreaCrackingRandom", (uint8_t*)&fAreaCrackingRandom - pThis, sizeof(fAreaCrackingRandom), NTypeDef::TYPE_TYPE_FLOAT );
 }
 
 int SWeaponRPGStats::SShell::operator&( IXmlSaver &saver )
@@ -1652,6 +1658,12 @@ int SWeaponRPGStats::SShell::operator&( IXmlSaver &saver )
 	saver.Add( "RelaxTime", &fRelaxTime );
 	saver.Add( "visProjectile", &pvisProjectile );
 	saver.Add( "MissleParams", &pMissleParams );
+	saver.Add( "AABBCrackBase", &fAABBCrackBase );
+	saver.Add( "AABBCrackRandom", &fAABBCrackRandom );
+	saver.Add( "CoverCrackBase", &fCoverCrackBase );
+	saver.Add( "CoverCrackRandom", &fCoverCrackRandom );
+	saver.Add( "AreaCrackingBase", &fAreaCrackingBase );
+	saver.Add( "AreaCrackingRandom", &fAreaCrackingRandom );
 
 	return 0;
 }
@@ -1688,6 +1700,18 @@ int SWeaponRPGStats::SShell::operator&( IBinSaver &saver )
 	saver.Add( 29, &fRelaxTime );
 	saver.Add( 30, &pvisProjectile );
 	saver.Add( 31, &pMissleParams );
+	saver.Add( 32, &fAABBCrackBase );
+	saver.Add( 33, &fAABBCrackRandom );
+	saver.Add( 34, &fCoverCrackBase );
+	saver.Add( 35, &fCoverCrackRandom );
+	if ( !saver.IsReading() || saver.HasChunk( 36 ) )
+	{
+		saver.Add( 36, &fAreaCrackingBase );
+	}
+	if ( !saver.IsReading() || saver.HasChunk( 37 ) )
+	{
+		saver.Add( 37, &fAreaCrackingRandom );
+	}
 
 	return 0;
 }
@@ -1700,7 +1724,7 @@ uint32_t SWeaponRPGStats::SShell::CalcCheckSum() const
 	__dwCheckSum = 1;
 
 	CCheckSum checkSum;
-	checkSum << eDamageType << nPiercing << nDamageRandom << fDamagePower << nPiercingRandom << fArea << fArea2 << fSpeed << fTraceSpeedCoeff << fTraceProbability << fTraceLength << fTraceWidth << etrajectory << fBrokeTrackProbability << szFireSound << fFireRate << fRelaxTime << pMissleParams;
+	checkSum << eDamageType << nPiercing << nDamageRandom << fDamagePower << nPiercingRandom << fArea << fArea2 << fSpeed << fTraceSpeedCoeff << fTraceProbability << fTraceLength << fTraceWidth << etrajectory << fBrokeTrackProbability << szFireSound << fFireRate << fRelaxTime << pMissleParams << fAABBCrackBase << fAABBCrackRandom << fCoverCrackBase << fCoverCrackRandom << fAreaCrackingBase << fAreaCrackingRandom;
 	__dwCheckSum = checkSum.GetCheckSum();
 	if ( __dwCheckSum == 0 )
 		__dwCheckSum = 1;
@@ -4359,6 +4383,13 @@ void SUnitBaseRPGStats::ReportMetaInfo() const
 	NMetaInfo::ReportMetaInfo( "UninstallRotate", (uint8_t*)&fUninstallRotate - pThis, sizeof(fUninstallRotate), NTypeDef::TYPE_TYPE_FLOAT );
 	NMetaInfo::ReportMetaInfo( "ArmorPattern", (uint8_t*)&pArmorPattern - pThis, sizeof(pArmorPattern), NTypeDef::TYPE_TYPE_REF );
 	NMetaInfo::ReportMetaInfo( "ExpPrice", (uint8_t*)&fExpPrice - pThis, sizeof(fExpPrice), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( "AABBStrengthMin", (uint8_t*)&fAABBStrengthMin - pThis, sizeof(fAABBStrengthMin), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( "AABBStrengthMax", (uint8_t*)&fAABBStrengthMax - pThis, sizeof(fAABBStrengthMax), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( "CoverStrengthMin", (uint8_t*)&fCoverStrengthMin - pThis, sizeof(fCoverStrengthMin), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( "CoverStrengthMax", (uint8_t*)&fCoverStrengthMax - pThis, sizeof(fCoverStrengthMax), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( "SpyDiscoveryRange", (uint8_t*)&fSpyDiscoveryRange - pThis, sizeof(fSpyDiscoveryRange), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( "AreaDmgResistanceMin", (uint8_t*)&fAreaDmgResistanceMin - pThis, sizeof(fAreaDmgResistanceMin), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( "AreaDmgResistanceMax", (uint8_t*)&fAreaDmgResistanceMax - pThis, sizeof(fAreaDmgResistanceMax), NTypeDef::TYPE_TYPE_FLOAT );
 }
 
 int SUnitBaseRPGStats::operator&( IXmlSaver &saver )
@@ -4398,6 +4429,13 @@ int SUnitBaseRPGStats::operator&( IXmlSaver &saver )
 	saver.Add( "UninstallRotate", &fUninstallRotate );
 	saver.Add( "ArmorPattern", &pArmorPattern );
 	saver.Add( "ExpPrice", &fExpPrice );
+	saver.Add( "AABBStrengthMin", &fAABBStrengthMin );
+	saver.Add( "AABBStrengthMax", &fAABBStrengthMax );
+	saver.Add( "CoverStrengthMin", &fCoverStrengthMin );
+	saver.Add( "CoverStrengthMax", &fCoverStrengthMax );
+	saver.Add( "SpyDiscoveryRange", &fSpyDiscoveryRange );
+	saver.Add( "AreaDmgResistanceMin", &fAreaDmgResistanceMin );
+	saver.Add( "AreaDmgResistanceMax", &fAreaDmgResistanceMax );
 
 	return 0;
 }
@@ -4439,6 +4477,31 @@ int SUnitBaseRPGStats::operator&( IBinSaver &saver )
 	saver.Add( 32, &fUninstallRotate );
 	saver.Add( 33, &pArmorPattern );
 	saver.Add( 34, &fExpPrice );
+	if ( !saver.IsReading() || saver.HasChunk( 36 ) )
+	{
+		saver.Add( 36, &fAABBStrengthMin );
+	}
+	if ( !saver.IsReading() || saver.HasChunk( 37 ) )
+	{
+		saver.Add( 37, &fAABBStrengthMax );
+	}
+	if ( !saver.IsReading() || saver.HasChunk( 38 ) )
+	{
+		saver.Add( 38, &fCoverStrengthMin );
+	}
+	if ( !saver.IsReading() || saver.HasChunk( 39 ) )
+	{
+		saver.Add( 39, &fCoverStrengthMax );
+	}
+	if ( !saver.IsReading() || saver.HasChunk( 40 ) )
+	{
+		saver.Add( 40, &fSpyDiscoveryRange );
+	}
+	saver.Add( 41, &fAreaDmgResistanceMin );
+	if ( !saver.IsReading() || saver.HasChunk( 42 ) )
+	{
+		saver.Add( 42, &fAreaDmgResistanceMax );
+	}
 
 	return 0;
 }
@@ -4451,7 +4514,7 @@ uint32_t SUnitBaseRPGStats::CalcCheckSum() const
 	__dwCheckSum = 1;
 
 	CCheckSum checkSum;
-	checkSum << SHPObjectRPGStats::CalcCheckSum() << eDBtype << pM1UnitTargetType << pM1UnitSpecific << pM1UnitActions << ePoliticalSide << eEncyclopediaFilterUnitType << nAIPassabilityClass << acksNames << fSight << fSightPower << fSpeed << fReverseSpeedModifier << fRotateSpeed << fPassability << nPriority << fCamouflage << nMaxArmor << nMinArmor << nBoundTileRadius << fWeight << fPrice << vAABBCenter << vAABBHalfSize << boundCircle << aabb_as << aabb_ds << animdescs << fSmallAABBCoeff << pActions << fUninstallTransport << fUninstallRotate << fExpPrice;
+	checkSum << SHPObjectRPGStats::CalcCheckSum() << eDBtype << pM1UnitTargetType << pM1UnitSpecific << pM1UnitActions << ePoliticalSide << eEncyclopediaFilterUnitType << nAIPassabilityClass << acksNames << fSight << fSightPower << fSpeed << fReverseSpeedModifier << fRotateSpeed << fPassability << nPriority << fCamouflage << nMaxArmor << nMinArmor << nBoundTileRadius << fWeight << fPrice << vAABBCenter << vAABBHalfSize << boundCircle << aabb_as << aabb_ds << animdescs << fSmallAABBCoeff << pActions << fUninstallTransport << fUninstallRotate << fExpPrice << fAABBStrengthMin << fAABBStrengthMax << fCoverStrengthMin << fCoverStrengthMax << fSpyDiscoveryRange << fAreaDmgResistanceMin << fAreaDmgResistanceMax;
 	__dwCheckSum = checkSum.GetCheckSum();
 	if ( __dwCheckSum == 0 )
 		__dwCheckSum = 1;
@@ -4986,6 +5049,52 @@ uint32_t SJoggingParams::CalcCheckSum() const
 
 
 
+void SSpecialSight::ReportMetaInfo( const std::string &szAddName, uint8_t *pThis ) const
+{
+	NMetaInfo::ReportMetaInfo( szAddName + "AngleStartRad", (uint8_t*)&fAngleStartRad - pThis, sizeof(fAngleStartRad), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( szAddName + "AngleEndRad", (uint8_t*)&fAngleEndRad - pThis, sizeof(fAngleEndRad), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( szAddName + "SightRange", (uint8_t*)&fSightRange - pThis, sizeof(fSightRange), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportMetaInfo( szAddName + "PlatformName", (uint8_t*)&szPlatformName - pThis, sizeof(szPlatformName), NTypeDef::TYPE_TYPE_STRING );
+}
+
+int SSpecialSight::operator&( IXmlSaver &saver )
+{
+	saver.Add( "AngleStartRad", &fAngleStartRad );
+	saver.Add( "AngleEndRad", &fAngleEndRad );
+	saver.Add( "SightRange", &fSightRange );
+	saver.Add( "PlatformName", &szPlatformName );
+
+	return 0;
+}
+
+int SSpecialSight::operator&( IBinSaver &saver )
+{
+	saver.Add( 2, &fAngleStartRad );
+	saver.Add( 3, &fAngleEndRad );
+	saver.Add( 4, &fSightRange );
+	saver.Add( 5, &szPlatformName );
+
+	return 0;
+}
+
+uint32_t SSpecialSight::CalcCheckSum() const
+{
+	CCheckSumScope scope( __dwCheckSum );
+	if ( __dwCheckSum != 0 )
+		return __dwCheckSum;
+	__dwCheckSum = 1;
+
+	CCheckSum checkSum;
+	checkSum << fAngleStartRad << fAngleEndRad << fSightRange << szPlatformName;
+	__dwCheckSum = checkSum.GetCheckSum();
+	if ( __dwCheckSum == 0 )
+		__dwCheckSum = 1;
+
+	return __dwCheckSum;
+}
+
+
+
 void SExtendedStats::ReportMetaInfo() const
 {
 	NMetaInfo::StartMetaInfoReport( "ExtendedStats", typeID, sizeof(*this) );
@@ -4993,6 +5102,10 @@ void SExtendedStats::ReportMetaInfo() const
 	uint8_t *pThis = (uint8_t*)this;
 	NMetaInfo::ReportMetaInfo( "ForwardTowed", (uint8_t*)&bForwardTowed - pThis, sizeof(bForwardTowed), NTypeDef::TYPE_TYPE_BOOL );
 	NMetaInfo::ReportMetaInfo( "VerticalOffsetAngleRad", (uint8_t*)&fVerticalOffsetAngleRad - pThis, sizeof(fVerticalOffsetAngleRad), NTypeDef::TYPE_TYPE_FLOAT );
+	NMetaInfo::ReportStructArrayMetaInfo( "SpecialSightsArray", &specialSightsArray, pThis );
+	NMetaInfo::ReportMetaInfo( "AggressiveAttacker", (uint8_t*)&bAggressiveAttacker - pThis, sizeof(bAggressiveAttacker), NTypeDef::TYPE_TYPE_BOOL );
+	NMetaInfo::ReportMetaInfo( "BinocularsPlatform", (uint8_t*)&szBinocularsPlatform - pThis, sizeof(szBinocularsPlatform), NTypeDef::TYPE_TYPE_STRING );
+	NMetaInfo::ReportMetaInfo( "BlockLooseAirAttacks", (uint8_t*)&bBlockLooseAirAttacks - pThis, sizeof(bBlockLooseAirAttacks), NTypeDef::TYPE_TYPE_BOOL );
 	NMetaInfo::FinishMetaInfoReport();
 }
 
@@ -5001,6 +5114,10 @@ int SExtendedStats::operator&( IXmlSaver &saver )
 	NMetaInfo::STerminalClassReporter reporter( this, saver );
 	saver.Add( "ForwardTowed", &bForwardTowed );
 	saver.Add( "VerticalOffsetAngleRad", &fVerticalOffsetAngleRad );
+	saver.Add( "SpecialSightsArray", &specialSightsArray );
+	saver.Add( "AggressiveAttacker", &bAggressiveAttacker );
+	saver.Add( "BinocularsPlatform", &szBinocularsPlatform );
+	saver.Add( "BlockLooseAirAttacks", &bBlockLooseAirAttacks );
 
 	return 0;
 }
@@ -5009,6 +5126,10 @@ int SExtendedStats::operator&( IBinSaver &saver )
 {
 	saver.Add( 2, &bForwardTowed );
 	saver.Add( 3, &fVerticalOffsetAngleRad );
+	saver.Add( 4, &specialSightsArray );
+	saver.Add( 5, &bAggressiveAttacker );
+	saver.Add( 6, &szBinocularsPlatform );
+	saver.Add( 7, &bBlockLooseAirAttacks );
 
 	return 0;
 }
@@ -5021,7 +5142,7 @@ uint32_t SExtendedStats::CalcCheckSum() const
 	__dwCheckSum = 1;
 
 	CCheckSum checkSum;
-	checkSum << bForwardTowed << fVerticalOffsetAngleRad;
+	checkSum << bForwardTowed << fVerticalOffsetAngleRad << specialSightsArray << bAggressiveAttacker << szBinocularsPlatform << bBlockLooseAirAttacks;
 	__dwCheckSum = checkSum.GetCheckSum();
 	if ( __dwCheckSum == 0 )
 		__dwCheckSum = 1;

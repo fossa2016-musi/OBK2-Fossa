@@ -8,6 +8,7 @@
 #include "MapEditorLib/MessageBoxes.h"
 #include "MapEditorLib/ResourceDefines.h"
 #include "MapEditorLib/Resources.h"
+#include "Misc/DetMath.h"
 #include "MovieDialogs.h"
 #include "SceneB2/CameraScriptMutators.h"
 #include "SceneB2/Scene.h"
@@ -1035,29 +1036,32 @@ bool CScriptCameraState::MoveKeys( const CArray1Bit &moveList, float fMoveValue,
 
 				// set to DB (sorted)
 				bool bResult = true;
-				for ( int i = 0; i < posKeys.size(); ++i )
+				for ( int nPosKey = 0; nPosKey < posKeys.size(); ++nPosKey )
 				{
+					bResult =
+							bResult &&
+							pObjectController->AddChangeOperation(
+									fmt::format( "ScriptMovies.ScriptMovieSequences.[{}].posKeys.[{}].StartTime", nSeqIndex, nPosKey ),
+									(float)( posKeys[nPosKey].fStartTime ),
+									pManipulator );
 					bResult = bResult &&
 					          pObjectController->AddChangeOperation(
-												fmt::format( "ScriptMovies.ScriptMovieSequences.[{}].posKeys.[{}].StartTime", nSeqIndex, i ),
-												(float)( posKeys[i].fStartTime ),
+												fmt::format(
+														"ScriptMovies.ScriptMovieSequences.[{}].posKeys.[{}].PositionIndex", nSeqIndex, nPosKey ),
+												(int)( posKeys[nPosKey].nPositionIndex ),
 												pManipulator );
 					bResult =
 							bResult &&
 							pObjectController->AddChangeOperation(
-									fmt::format( "ScriptMovies.ScriptMovieSequences.[{}].posKeys.[{}].PositionIndex", nSeqIndex, i ),
-									(int)( posKeys[i].nPositionIndex ),
+									fmt::format( "ScriptMovies.ScriptMovieSequences.[{}].posKeys.[{}].IsTangentIn", nSeqIndex, nPosKey ),
+									(bool)( posKeys[nPosKey].bIsTangentIn ),
 									pManipulator );
-					bResult = bResult &&
-					          pObjectController->AddChangeOperation(
-												fmt::format( "ScriptMovies.ScriptMovieSequences.[{}].posKeys.[{}].IsTangentIn", nSeqIndex, i ),
-												(bool)( posKeys[i].bIsTangentIn ),
-												pManipulator );
-					bResult = bResult &&
-					          pObjectController->AddChangeOperation(
-												fmt::format( "ScriptMovies.ScriptMovieSequences.[{}].posKeys.[{}].IsTangentIn", nSeqIndex, i ),
-												(bool)( posKeys[i].bIsTangentOut ),
-												pManipulator );
+					bResult =
+							bResult &&
+							pObjectController->AddChangeOperation(
+									fmt::format( "ScriptMovies.ScriptMovieSequences.[{}].posKeys.[{}].IsTangentIn", nSeqIndex, nPosKey ),
+									(bool)( posKeys[nPosKey].bIsTangentOut ),
+									pManipulator );
 				}
 				if ( bResult )
 				{
@@ -1110,9 +1114,9 @@ void CScriptCameraState::Draw( IPaintContext *pPaintDC )
 		}
 		//
 		CVec3 vNewDir( VNULL3 );
-		CVec3 vDir = CVec3( sin( ToRadian( it->fYaw ) ) * cos( ToRadian( it->fPitch ) ),
-		                    -cos( ToRadian( it->fYaw ) ) * cos( ToRadian( it->fPitch ) ),
-		                    sin( ToRadian( it->fPitch ) ) );
+		CVec3 vDir = CVec3( NDetMath::Sin( ToRadian( it->fYaw ) ) * NDetMath::Cos( ToRadian( it->fPitch ) ),
+		                    -NDetMath::Cos( ToRadian( it->fYaw ) ) * NDetMath::Cos( ToRadian( it->fPitch ) ),
+		                    NDetMath::Sin( ToRadian( it->fPitch ) ) );
 
 		if ( vDir.z != 0 )
 		{
@@ -1372,16 +1376,16 @@ void CScriptCameraState::RefreshScriptCameraMarkers()
 		}
 		//
 		CVec3 vPos = it->vPosition;
-		CVec3 vDir = CVec3( sin( ToRadian( it->fYaw ) ) * cos( ToRadian( it->fPitch ) ),
-		                    -cos( ToRadian( it->fYaw ) ) * cos( ToRadian( it->fPitch ) ),
-		                    sin( ToRadian( it->fPitch ) ) );
+		CVec3 vDir = CVec3( NDetMath::Sin( ToRadian( it->fYaw ) ) * NDetMath::Cos( ToRadian( it->fPitch ) ),
+		                    -NDetMath::Cos( ToRadian( it->fYaw ) ) * NDetMath::Cos( ToRadian( it->fPitch ) ),
+		                    NDetMath::Sin( ToRadian( it->fPitch ) ) );
 		vDir = CVec3( -vDir.y, vDir.x, 0 ); // rotate new vDir 90 degree over OZ
 		Normalize( &vDir );
 
 		CQuat qRotation = CQuat( ToRadian( it->fYaw ), V3_AXIS_Z );
 		qRotation *= CQuat( ToRadian( -90.0 - it->fPitch ), vDir );
 
-		CVec3 vScale( 0.8 * tan( ToRadian( it->fFOV / 2 ) ), 0.8 * tan( ToRadian( it->fFOV / 2 ) ), 1 );
+		CVec3 vScale( 0.8 * NDetMath::Tan( ToRadian( it->fFOV / 2 ) ), 0.8 * NDetMath::Tan( ToRadian( it->fFOV / 2 ) ), 1 );
 		vScale *= 2;
 
 		int nObjectSceneID =
@@ -1536,7 +1540,7 @@ int CScriptCameraState::SelectCameraByMovieParams( int nMovieID, float fTime ) c
 	      itKey != movie.posKeys.end();
 	      ++itKey )
 	{
-		if ( fabs( itKey->fStartTime - fTime ) <= DEF_SEL_RAD )
+		if ( std::fabs( itKey->fStartTime - fTime ) <= DEF_SEL_RAD )
 		{
 			return itKey->nPositionIndex;
 		}

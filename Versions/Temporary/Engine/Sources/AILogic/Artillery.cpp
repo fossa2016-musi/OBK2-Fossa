@@ -21,6 +21,8 @@
 
 #include "AILogic_export.h"
 
+#include <vector>
+
 #include <fmt/format.h>
 
 REGISTER_SAVELOAD_CLASS( AILOGIC, 0x1108D4AB, CArtillery );
@@ -156,20 +158,42 @@ void CArtillery::TakeDamage( const float fDamage,
 		// пушка умерла, убить артиллеристов
 		if ( HasServeCrew() )
 		{
-			while ( IsValidObj( pCrew ) && pCrew->Size() != 0 )
+			// Death callbacks mutate the formation, but an already dead member does not.
+			// Visit the original roster once so a stale first member cannot stall the simulation.
+			CPtr<CFormation> pDyingCrew = pCrew;
+			std::vector<CPtr<CSoldier>> crewMembers;
+			for ( int i = 0; i < pCrew->Size(); ++i )
 			{
+				crewMembers.push_back( ( *pCrew )[i] );
+			}
+			for ( const CPtr<CSoldier> &pSoldier : crewMembers )
+			{
+				if ( !IsValidObj( pCrew ) || pCrew != pDyingCrew )
+				{
+					break;
+				}
+				if ( !IsValidObj( pSoldier ) || !pSoldier->IsAlive() ||
+				     ( pSoldier->GetFormation() != pDyingCrew && pSoldier->GetMemFormation() != pDyingCrew ) )
+				{
+					continue;
+				}
 				if ( pShotUnit )
 				{
 					theStatistics.UnitKilled( nPlayerOfShoot,
-					                          ( *pCrew )[0]->GetPlayer(),
-					                          ( *pCrew )[0]->GetStats()->fExpPrice,
+					                          pSoldier->GetPlayer(),
+					                          pSoldier->GetStats()->fExpPrice,
 					                          pShotUnit->GetReinforcementType(),
 					                          GetReinforcementType(),
 					                          true );
 				}
 				//theMPInfo.UnitsKilled( nPlayerOfShoot, (*pCrew)[0]->GetStats()->fPrice, (*pCrew)[0]->GetPlayer() );
 
-				( *pCrew )[0]->Die( false, 0 );
+				pSoldier->Die( false, 0 );
+			}
+			if ( IsValidObj( pCrew ) && pCrew == pDyingCrew && pCrew->Size() != 0 )
+			{
+				// Dead or missing members left behind no death callback to retire their formation.
+				pCrew->Disappear();
 			}
 			if ( IsValidObj( pCrew ) )
 			{
@@ -308,6 +332,13 @@ void CArtillery::SetCrew( class CFormation *_pCrew, const bool bCapture )
 
 	pCrew = _pCrew;
 	ChangePlayer( pCrew->GetPlayer() ); // принять сторону команды
+	// Serving soldiers inherit the gun's visibility instead of recalculating their own.
+	// A newly attached crew needs an update even when the already-visible gun does not change visibility.
+	CalcVisibility( true );
+	for ( uint8_t party = 0; party < 3; ++party )
+	{
+		UpdateCrewAndTruckVisibility( party, IsVisible( party ) );
+	}
 	if ( bCapture )
 	{
 		theGroupLogic.UnitCommand( SAIUnitCmd( ACTION_MOVE_GUNSERVE, GetUniqueId() ), pCrew, false );
@@ -829,7 +860,8 @@ void CArtillery::InstallAction( const EActionNotify eInstallAction, bool bAlread
 		{
 			if ( IsInTankPit() )
 			{
-				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ), this );
+				// Leaving a pit is a movement prerequisite, even if the ability is no longer available.
+				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), this );
 			}
 			else
 			{
@@ -1043,10 +1075,17 @@ const uint32_t CArtillery::GetNormale( const CVec2 &vArtCenter ) const
 		const CVec2 vTraCenter = pTransport->GetCenterPlain();
 		CVec3 vTraCenter3D( vTraCenter, GetHeights()->GetVisZ( vTraCenter.x, vTraCenter.y ) );
 
-		const CVec2 vArtCenter = GetCenterPlain();
-		const CVec3 vArtCenter3D( vArtCenter, GetHeights()->GetVisZ( vArtCenter.x, vArtCenter.y ) );
+		// This was called vArtCenter until 2026-10-25 and so shadowed the
+		// parameter, which is why the branch reads as though it used it. It
+		// does not: the towed normal is built from the gun's own centre and
+		// the transport's current hook point, both of this frame, so a caller
+		// asking for the normal at a past placement (CCommonUnit does, with
+		// vOldPlacement) gets the current one. Open question recorded rather
+		// than changed, the behaviour being what shipped.
+		const CVec2 vOwnCenter = GetCenterPlain();
+		const CVec3 vArtCenter3D( vOwnCenter, GetHeights()->GetVisZ( vOwnCenter.x, vOwnCenter.y ) );
 		const SMechUnitRPGStats *pArt = checked_cast<const SMechUnitRPGStats *>( GetStats() );
-		NI_VERIFY( fabs( pArt->vTowPoint.y ) >= FP_EPSILON,
+		NI_VERIFY( std::fabs( pArt->vTowPoint.y ) >= FP_EPSILON,
 		           fmt::format( "DESIGNERS BUG: invalid tow point for unit {}", NDb::GetResName( pArt ) ),
 		           return CAIUnit::GetNormale() );
 

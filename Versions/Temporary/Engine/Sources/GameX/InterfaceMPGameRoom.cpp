@@ -7,9 +7,11 @@
 #include "InterfaceMisc.h"
 #include "InterfaceMPGameRoom.h"
 #include "InterfaceState.h"
+#include "MessageParts.h"
 #include "Misc/2Darray.h"
 #include "Misc/StrProc.h"
 #include "Misc/Win32Random.h"
+#include "MPCoopRules.h"
 #include "MultiplayerCommandManager.h"
 #include "port/time.h"
 #include "SceneB2/Scene.h"
@@ -25,12 +27,32 @@
 
 #include "GameX_export.h"
 
+#include <algorithm>
 #include <cstdint>
 
 #include <fmt/format.h>
 #include <zconf.h>
 
 static bool s_bMPAllowStartGame;
+
+namespace
+{
+std::wstring GetLobbyMessageFormat( const ITextView *pTextView )
+{
+	// Replacing a fixed message must retain its DB font, colour and alignment.
+	const auto *pDesc = checked_cast<const NDb::SWindowTextView *>( pTextView->GetDesc() );
+	if ( pDesc->pTextFormat && CHECK_TEXT_NOT_EMPTY_PRE( pDesc->pTextFormat->, FormatString ) )
+	{
+		return GET_TEXT_PRE( pDesc->pTextFormat->, FormatString );
+	}
+	if ( pDesc->pTextString && pDesc->pTextString->pShared &&
+	     CHECK_TEXT_NOT_EMPTY_PRE( pDesc->pTextString->pShared->, FormatString ) )
+	{
+		return GET_TEXT_PRE( pDesc->pTextString->pShared->, FormatString );
+	}
+	return std::wstring();
+}
+} // namespace
 
 // CInterfaceMPGameRoom
 
@@ -213,73 +235,15 @@ bool CInterfaceMPGameRoom::Execute( const std::string &szSender, const std::stri
 
 int CInterfaceMPGameRoom::SelectionIndexToNationIndex( int nSelectionIndex )
 {
-	const NDb::SMultiplayerConsts *pMPConsts = NGameX::GetMPConsts();
-	if ( !pMPConsts )
-	{
-		return 0;
-	}
-
-	int nTechLevel = gameDesc.nTechLevel;
-	const std::vector<NDb::SMultiplayerSide> &sides = pMPConsts->sides;
-
-	// IsSideAvailable also answers the sides[0] on an empty sides array that this
-	// asked for before. The tech level is the host's, not ours.
-	if ( NGameX::IsSideAvailable( pMPConsts, 0, nTechLevel ) && nSelectionIndex == 0 )
-	{
-		return 0;
-	}
-
-	// nSelectionIndex is always >= 1
-	int nValidIndex = 0;
-	for ( int i = 0; i < sides.size(); i++ )
-	{
-		if ( NGameX::IsSideAvailable( pMPConsts, i, nTechLevel ) )
-		{
-			nValidIndex++;
-		}
-
-		if ( nValidIndex == nSelectionIndex )
-		{
-			return i;
-		}
-	}
-
-	// If nation index selection is somehow wrong (it should never be), just pick a random one..
-	return 0;
+	const auto nations = NGameX::GetAllowedMultiplayerNations( gameDesc );
+	return nSelectionIndex > 0 && nSelectionIndex <= nations.size() ? nations[nSelectionIndex - 1] : -1;
 }
 
 int CInterfaceMPGameRoom::NationIndexToSelectionIndex( int nCountryIndex )
 {
-	const NDb::SMultiplayerConsts *pMPConsts = NGameX::GetMPConsts();
-	if ( !pMPConsts )
-	{
-		return -1;
-	}
-
-	int nTechLevel = gameDesc.nTechLevel;
-	const std::vector<NDb::SMultiplayerSide> &sides = pMPConsts->sides;
-
-	// nCountryIndex is the country in a slot update from the host, and it is the
-	// bound of a loop over the sides array rather than a subscript of it, so an
-	// out of range value walked off the end instead of being rejected. Stop at
-	// the last side: a country the database does not have selects nothing, which
-	// is what the -1 this starts from means to the caller.
-	int nLastSide = nCountryIndex;
-	if ( nLastSide >= int( sides.size() ) )
-	{
-		nLastSide = int( sides.size() ) - 1;
-	}
-
-	int nValidIndex = -1;
-	for ( int i = 0; i <= nLastSide; i++ )
-	{
-		if ( NGameX::IsSideAvailable( pMPConsts, i, nTechLevel ) )
-		{
-			nValidIndex++;
-		}
-	}
-
-	return nValidIndex;
+	const auto nations = NGameX::GetAllowedMultiplayerNations( gameDesc );
+	const auto pos = std::find( nations.begin(), nations.end(), nCountryIndex );
+	return pos == nations.end() ? -1 : int( pos - nations.begin() );
 }
 
 bool CInterfaceMPGameRoom::OnPlayerCombo( const std::string &szSender )
@@ -287,7 +251,7 @@ bool CInterfaceMPGameRoom::OnPlayerCombo( const std::string &szSender )
 	int nIndex = -1;
 	for ( int i = 0; i < slots.size(); ++i )
 	{
-		if ( slots[i].pPlayerCombo->GetName() == szSender )
+		if ( slots[i].pPlayerCombo && slots[i].pPlayerCombo->GetName() == szSender )
 		{
 			nIndex = i;
 			break;
@@ -321,6 +285,10 @@ bool CInterfaceMPGameRoom::OnPlayerCombo( const std::string &szSender )
 
 bool CInterfaceMPGameRoom::OnChangeSideReaction()
 {
+	if ( NGameX::IsMultiplayerNationSelectionDisabled( gameDesc ) )
+	{
+		return true;
+	}
 	// Invoked when OWN slot changes
 	// Process country change
 	SUISlot &slot = slots[nOwnSlot];
@@ -345,7 +313,7 @@ bool CInterfaceMPGameRoom::OnChangeTeamReaction()
 	// Invoked when OWN slot changes
 	// Process team change
 	SUISlot &slot = slots[nOwnSlot];
-	slot.info.nTeam = slot.pTeam->GetState();
+	slot.info.nTeam = NGameX::IsCoopGame( gameDesc ) ? 0 : slot.pTeam->GetState();
 
 	SendUpdateSlot( nOwnSlot );
 	CheckStartConditions();
@@ -422,8 +390,8 @@ bool CInterfaceMPGameRoom::OnRejectGameReaction()
 	SUISlot &slot = slots[nOwnSlot];
 	slot.info.bAccept = false;
 	slot.pColour->Enable( true );
-	slot.pCountry->Enable( true );
-	slot.pTeam->Enable( true );
+	slot.pCountry->Enable( NGameX::GetAllowedMultiplayerNationsForSlot( gameDesc, nOwnSlot ).size() > 1 );
+	slot.pTeam->Enable( !NGameX::IsCoopGame( gameDesc ) );
 	if ( slot.pControlDisabler )
 	{
 		slot.pControlDisabler->ShowWindow( false );
@@ -437,25 +405,19 @@ bool CInterfaceMPGameRoom::OnRejectGameReaction()
 void CInterfaceMPGameRoom::SendUpdateSlot( const int nSlot )
 {
 	CPtr<SMPUIUpdateSlotMessage> pMsg = new SMPUIUpdateSlotMessage;
+	if ( NGameX::IsMultiplayerNationSelectionDisabled( gameDesc ) )
+	{
+		const auto nations = NGameX::GetAllowedMultiplayerNationsForSlot( gameDesc, nSlot );
+		if ( !nations.empty() )
+		{
+			slots[nSlot].info.nCountry = nations.front();
+		}
+		slots[nSlot].info.bRandomCountry = false;
+	}
 	if ( slots[nSlot].info.bRandomCountry )
 	{
-		const NDb::SMultiplayerConsts *pMPConsts = NGameX::GetMPConsts();
-		const std::vector<NDb::SMultiplayerSide> &sides = pMPConsts->sides;
-		int nTechLevel = gameDesc.nTechLevel;
-
-		// Build a list of valid nation indexes and pick a random one from there
-		std::vector<int> validIndexes;
-		for ( int i = 0; i < sides.size(); i++ )
-		{
-			if ( NGameX::IsSideAvailable( pMPConsts, i, nTechLevel ) )
-			{
-				validIndexes.push_back( i );
-			}
-		}
-
-		// Every side can be unavailable at the tech level the host chose, and now
-		// that the loop above can say so the empty list has to be handled: keep
-		// whatever country the slot already had rather than subscripting nothing.
+		// Display, Random and backend validation use the same map-filtered IDs.
+		const auto validIndexes = NGameX::GetAllowedMultiplayerNations( gameDesc );
 		if ( !validIndexes.empty() )
 		{
 			slots[nSlot].info.nCountry = validIndexes[NWin32Random::Random( validIndexes.size() )];
@@ -523,7 +485,10 @@ void CInterfaceMPGameRoom::SetTimeLimit( int nTimeLimit )
 	{
 		return;
 	}
-	std::wstring wszText = NStr::ToUnicode( fmt::format( "{} min.", nTimeLimit ) );
+	// COOP has no clock limit; keep the same DB styling as the CLASSIC value.
+	const std::wstring wszText = NGameX::IsCoopGame( gameDesc )
+	                                 ? L"<val MP_TIME_LIMIT_NONE>"
+	                                 : std::to_wstring( nTimeLimit ) + L"<val TIME_MINUTES_SUFFIX>";
 	pTimeLimit->SetText( pTimeLimit->GetDBText() + wszText );
 }
 
@@ -565,6 +530,12 @@ bool CInterfaceMPGameRoom::OnGameRoomInitMessage( const SMPUIGameRoomInitMessage
 				break;
 		}
 		std::wstring wszReason = GetScreen()->GetTextEntry( szReasonCode );
+		// The reason texts are fixed sentences from the game data; the detail
+		// says what actually failed. <br> is how UI text breaks lines.
+		if ( !pMsg->szDetail.empty() )
+		{
+			wszReason += ( wszReason.empty() ? L"" : L"<br>" ) + NStr::ToUnicode( pMsg->szDetail );
+		}
 		if ( wszReason.length() > 0 )
 		{
 			NMainLoop::Command( ML_COMMAND_MESSAGE_BOX,
@@ -585,7 +556,8 @@ bool CInterfaceMPGameRoom::OnGameRoomInitMessage( const SMPUIGameRoomInitMessage
 	// Store info
 	pSessionName->SetText( pSessionName->GetDBText() + NStr::ToUnicode( pMsg->szSessionName ) );
 	gameDesc = pMsg->specificInfo;
-	const int nPlayers = gameDesc.nPlayers;
+	const int nPlayers = NGameX::GetMultiplayerSlotCount( gameDesc );
+	const auto nations = NGameX::GetAllowedMultiplayerNations( gameDesc );
 
 	// Prepare info for slots (country list, colour list)
 	//
@@ -597,12 +569,12 @@ bool CInterfaceMPGameRoom::OnGameRoomInitMessage( const SMPUIGameRoomInitMessage
 	{
 		pTechLevel->SetText( pTechLevel->GetDBText() + GET_TEXT_PRE( pMPConsts->techLevels[gameDesc.nTechLevel]., Name ) );
 	}
-	pNumPlayers->SetText( pNumPlayers->GetDBText() + NStr::ToUnicode( std::to_string( nPlayers ) ) );
+	pNumPlayers->SetText( pNumPlayers->GetDBText() + NStr::ToUnicode( std::to_string( gameDesc.nPlayers ) ) );
 	if ( gameDesc.pMPMap )
 	{
 		pMapName->SetText( pMapName->GetDBText() + GET_TEXT_PRE( gameDesc.pMPMap->, MapName ) );
 	}
-	pTimeLimit->SetText( pTimeLimit->GetDBText() + NStr::ToUnicode( fmt::format( "{} min", gameDesc.nTimeLimit ) ) );
+	SetTimeLimit( gameDesc.nTimeLimit );
 	pCaptureTime->SetText( pCaptureTime->GetDBText() +
 	                       NStr::ToUnicode( fmt::format( "{} sec", gameDesc.nCaptureTime ) ) );
 	pGameSpeed->SetText( pGameSpeed->GetDBText() + NStr::ToUnicode( std::to_string( gameDesc.nGameSpeed ) ) );
@@ -621,6 +593,11 @@ bool CInterfaceMPGameRoom::OnGameRoomInitMessage( const SMPUIGameRoomInitMessage
 	for ( int i = 0; i < nPlayers; ++i )
 	{
 		SUISlot &slot = slots[i];
+		if ( !NGameX::IsHumanMultiplayerSlot( gameDesc, i ) )
+		{
+			slot.info.bAccept = true;
+			continue;
+		}
 
 		// Set up list items
 		IWindow *pWnd = AddWindowCopy( pList, pSlotTemplate );
@@ -631,21 +608,20 @@ bool CInterfaceMPGameRoom::OnGameRoomInitMessage( const SMPUIGameRoomInitMessage
 		slot.pPlayerName->SetName( fmt::format( "Name{}", i ) );
 		slot.pCountry = GetChildChecked<IComboBox>( pWnd, "Country", true );
 		slot.pCountry->SetName( fmt::format( "Country{}", i ) );
+		slot.pCountry->ShowWindow( !NGameX::IsMultiplayerNationSelectionDisabled( gameDesc ) );
 
 		//Set viewer
 		slot.pCountry->SetViewer( new CTextureViewer() );
-		CPtr<CTextureData> pRandomItem =
-				new CTextureData( pMPConsts->pRandomCountryIcon, GetScreen()->GetTextEntry( "TT_RANDOM_COUNTRY" ) );
+		CPtr<CTextureData> pRandomItem = new CTextureData( pMPConsts->pRandomCountryIcon,
+		                                                   GetScreen()->GetTextEntry( "TT_RANDOM_COUNTRY" ),
+		                                                   NGameX::GetRandomCountryImage( pMPConsts ) );
 		slot.pCountry->AddItem( pRandomItem );
-		for ( int j = 0; j < pMPConsts->sides.size(); ++j )
+		for ( int j : nations )
 		{
-			if ( pMPConsts->sides[j].pPartyInfo && NGameX::IsSideAvailable( pMPConsts, j, gameDesc.nTechLevel ) &&
-			     CHECK_TEXT_NOT_EMPTY_PRE( pMPConsts->sides[j]., Name ) )
-			{
-				CPtr<CTextureData> pData =
-						new CTextureData( pMPConsts->sides[j].pListItemIcon, GET_TEXT_PRE( pMPConsts->sides[j]., Name ) );
-				slot.pCountry->AddItem( pData );
-			}
+			CPtr<CTextureData> pData = new CTextureData( pMPConsts->sides[j].pListItemIcon,
+			                                             GET_TEXT_PRE( pMPConsts->sides[j]., Name ),
+			                                             NGameX::GetSideFlagImage( pMPConsts, j, gameDesc.nTechLevel ) );
+			slot.pCountry->AddItem( pData );
 		}
 
 		slot.pTeam = GetChildChecked<IButton>( pWnd, "Team", true );
@@ -720,7 +696,12 @@ bool CInterfaceMPGameRoom::OnGameRoomInitMessage( const SMPUIGameRoomInitMessage
 
 bool CInterfaceMPGameRoom::OnUpdateSlotMessage( SMPUIUpdateSlotMessage *pMsg )
 {
-	NI_VERIFY( pMsg->nSlot < slots.size(), "PRG: nSlot passed exceeds max", return true );
+	NI_VERIFY( pMsg->nSlot >= 0 && pMsg->nSlot < slots.size(), "PRG: nSlot passed exceeds max", return true );
+	// An authoritative update can reject a start request while peers change state.
+	if ( IWindow *pPopup = GetChildChecked<IWindow>( pMain, "Initializing", false ) )
+	{
+		pPopup->ShowWindow( false );
+	}
 
 	slots[pMsg->nSlot].info = pMsg->info;
 
@@ -739,8 +720,19 @@ void CInterfaceMPGameRoom::UpdateInterior()
 	for ( int i = 0; i < slots.size(); ++i )
 	{
 		SUISlot &slot = slots[i];
+		if ( !slot.pPlayerNameText )
+		{
+			continue;
+		}
 
 		slot.pPlayerNameText->SetText( slot.pPlayerNameText->GetDBText() + NStr::ToUnicode( slot.info.szName ) );
+		const auto nations = NGameX::GetAllowedMultiplayerNationsForSlot( gameDesc, i );
+		if ( nations.size() == 1 )
+		{
+			slot.info.nCountry = nations.front();
+			slot.info.bRandomCountry = false;
+			slot.pCountry->Enable( false );
+		}
 		if ( slot.info.bRandomCountry )
 		{
 			slot.pCountry->Select( 0 );
@@ -755,8 +747,8 @@ void CInterfaceMPGameRoom::UpdateInterior()
 
 		// Hide unused slots
 		//slot.pPlayerName->ShowWindow( slot.info.bPresent );
-		slot.pCountry->ShowWindow( slot.info.bPresent );
-		slot.pTeam->ShowWindow( slot.info.bPresent );
+		slot.pCountry->ShowWindow( slot.info.bPresent && !NGameX::IsMultiplayerNationSelectionDisabled( gameDesc ) );
+		slot.pTeam->ShowWindow( slot.info.bPresent && !NGameX::IsCoopGame( gameDesc ) );
 		slot.pColour->ShowWindow( slot.info.bPresent );
 		slot.pAccept->ShowWindow( slot.info.bPresent );
 
@@ -811,6 +803,22 @@ void CInterfaceMPGameRoom::UpdateInterior()
 				}
 			}
 		}
+		if ( slot.info.bPresent && i != nOwnSlot )
+		{
+			// Query the local pair's selected route, never another player's slot metadata.
+			switch ( Singleton<IMPToUIManager>()->GetPeerRoute( i ) )
+			{
+				case EPeerConnectionRoute::Direct:
+					wszPingTooltip += L" (Direct UDP)";
+					break;
+				case EPeerConnectionRoute::Relay:
+					wszPingTooltip += L" (Server relay)";
+					break;
+				default:
+					wszPingTooltip += L" (Connecting)";
+					break;
+			}
+		}
 		slot.pPing->SetTooltip( wszPingTooltip );
 	}
 
@@ -832,10 +840,9 @@ void CInterfaceMPGameRoom::UpdateInterior()
 void CInterfaceMPGameRoom::CheckStartConditions()
 {
 	bool bCanBeginGame = bHost;
-	int nTeams[2];
-	nTeams[0] = 0;
-	nTeams[1] = 0;
 	int nColourMask = 0;
+	int nPresentPlayers = 0;
+	int nTeamMask = 0;
 
 	enum
 	{
@@ -849,11 +856,6 @@ void CInterfaceMPGameRoom::CheckStartConditions()
 	{
 		SUISlot &slot = slots[i];
 
-		if ( slot.info.bPresent )
-		{
-			nTeams[slot.info.nTeam] += 1;
-		}
-
 		if ( slot.info.bPresent && !slot.info.bAccept )
 		{
 			bCanBeginGame = false;
@@ -865,6 +867,17 @@ void CInterfaceMPGameRoom::CheckStartConditions()
 
 		if ( slot.info.bPresent )
 		{
+			++nPresentPlayers;
+			if ( slot.info.nTeam >= 0 && slot.info.nTeam < 2 )
+			{
+				nTeamMask |= 1 << slot.info.nTeam;
+			}
+			if ( slot.info.nColour < 0 || slot.info.nColour >= 32 )
+			{
+				bCanBeginGame = false;
+				eState = E_COLOUR;
+				continue;
+			}
 			int nSlotColourMask = 1UL << slot.info.nColour;
 			if ( nColourMask & nSlotColourMask )
 			{
@@ -875,10 +888,51 @@ void CInterfaceMPGameRoom::CheckStartConditions()
 		}
 	}
 
-	if ( !( nTeams[0] > 0 && nTeams[1] > 0 ) )
+	std::vector<SMPSlot> lobbySlots;
+	for ( const auto &slot : slots )
+	{
+		lobbySlots.push_back( slot.info );
+	}
+	std::string szRulesError;
+	if ( !NGameX::ValidateMultiplayerLobby( gameDesc, lobbySlots, &szRulesError ) )
 	{
 		bCanBeginGame = false;
-		eState = E_SIDE;
+		if ( eState == E_OK )
+		{
+			eState = E_SIDE;
+			if ( pCantStartSide )
+			{
+				const bool bCoop = NGameX::IsCoopGame( gameDesc );
+				const bool bMissingPlayers = nPresentPlayers < 2 || ( !bCoop && nTeamMask != 3 );
+				if ( bMissingPlayers && !bCoop )
+				{
+					// Keep the original screen translation as a backup for older data.
+					const std::wstring &wszLegacy = pCantStartSide->GetDBText();
+					if ( !NGameX::FindMessagePart( NGameX::GetUIConsts(), L"CANT_START_SAME_TEAM" ).empty() || wszLegacy.empty() )
+					{
+						pCantStartSide->SetText( GetLobbyMessageFormat( pCantStartSide ) + L"<val CANT_START_SAME_TEAM>" );
+					}
+					else
+					{
+						pCantStartSide->SetText( wszLegacy );
+					}
+				}
+				else
+				{
+					std::wstring wszMessage = NStr::ToUnicode( szRulesError );
+					if ( bMissingPlayers )
+					{
+						wszMessage = GetScreen()->GetTextEntry( "CANT_START_COOP_PLAYERS" );
+						if ( wszMessage.empty() ||
+						     !NGameX::FindMessagePart( NGameX::GetUIConsts(), L"CANT_START_COOP_PLAYERS" ).empty() )
+						{
+							wszMessage = L"<val CANT_START_COOP_PLAYERS>";
+						}
+					}
+					pCantStartSide->SetText( GetLobbyMessageFormat( pCantStartSide ) + wszMessage );
+				}
+			}
+		}
 	}
 
 	// CRAP

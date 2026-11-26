@@ -1,6 +1,7 @@
 #include "stdafx.h"
 
 #include "AICmdsAutoMagic.h"
+#include "AILogic/AIDebugInfo.h"
 #include "AILogic/B2AI.h"
 #include "GameXClassIDs.h"
 #include "InterfaceMisc.h"
@@ -18,7 +19,6 @@
 
 #include "MemoryLib_export.h"
 
-#include <chrono>
 #include <thread>
 // CCommandsHistory, for save_replay: the cast to it needs the complete type,
 // and SaveReplay is on the concrete class rather than on ICommandsHistory.
@@ -26,6 +26,7 @@
 #include "3Dmotor/LoadingCounter.h"
 #include "B2_M1_World/ClientAckManager.h"
 #include "CommandsHistory.h"
+#include "CoopPlayerInfo.h"
 #include "CustomMissions.h" // NCustom::VerifyMapPlayable, before a mission starts
 #include "DBGameRoot.h"
 #include "DBMPConsts.h"
@@ -34,9 +35,11 @@
 #include "InterfaceNotifications.h"
 #include "libdb/Db.h"
 #include "Main/MainLoopCommands.h"
+#include "Misc/Time64.h" // GetLongTickCount, for the map load phase timings
 #include "Misc/Win32Random.h"
 #include "MissionReinforcements.h"
 #include "MissionUnitFullInfo.h"
+#include "MPTransceiver.h"
 #include "MultiplayerCommandManager.h"
 #include "port/time.h"
 #include "SaveLoadHelper.h"
@@ -53,6 +56,7 @@
 #include "UI/SceneClassIDs.h"
 #include "UI/Window.h"
 #include "UISpecificB2/DBUISpecificB2.h"
+#include "UISpecificB2/UISpecificB2.h"
 
 #include "GameX_export.h"
 
@@ -61,9 +65,12 @@
 
 #include <fmt/format.h>
 
-static int WARFOG_HARD_RECT_WIDTH = 2;
-static int WARFOG_MIN_VALUE = 128;
-static int WARFOG_UPDATE_PERIOD = 1000;
+static constexpr int DEFAULT_WARFOG_HARD_RECT_WIDTH = 2;
+static constexpr int DEFAULT_WARFOG_MIN_VALUE = 128;
+static constexpr int DEFAULT_WARFOG_UPDATE_PERIOD = 1000;
+static int WARFOG_HARD_RECT_WIDTH = DEFAULT_WARFOG_HARD_RECT_WIDTH;
+static int WARFOG_MIN_VALUE = DEFAULT_WARFOG_MIN_VALUE;
+static int WARFOG_UPDATE_PERIOD = DEFAULT_WARFOG_UPDATE_PERIOD;
 
 static int CHAT_MESSAGE_VISIBLE_TIME = 5000;
 static int CHAT_MESSAGE_MAX_VISIBLE_TIME = 15000;
@@ -235,6 +242,15 @@ bool CInterfaceMission::CReactions::Execute( const std::string &szSender,
                                              const std::string &szReaction,
                                              uint16_t wKeyboardFlags )
 {
+	if ( szReaction == "MissionTransferToggle" )
+	{
+		return pInterface->OnTransferToggle();
+	}
+	if ( szReaction == "MissionTransferPlayer" )
+	{
+		return pInterface->OnTransferPlayer( szSender );
+	}
+
 	if ( szReaction == "FullInfoMember" )
 	{
 		return pInterface->OnClickFullInfoMember( szSender );
@@ -394,7 +410,6 @@ CInterfaceMission::CInterfaceMission()
 	AddObserver( "reinf_update_minimap_pos", &CInterfaceMission::MsgUpdateMinimapPos );
 	AddObserver( "reinf_mode", &CInterfaceMission::MsgReinfMode );
 	AddObserver( "forced_action_call_no_reinf", &CInterfaceMission::MsgForcedActionCallNoReinf );
-	AddObserver( "bad_weather", &CInterfaceMission::MsgBadWeather );
 	AddObserver( "avia_returns", &CInterfaceMission::MsgAviaReturns );
 
 	// super weapon
@@ -476,6 +491,11 @@ CInterfaceMission::~CInterfaceMission()
 	Singleton<IMusicSystem>()->Clear();
 	Singleton<IClientAckManager>()->Clear();
 	GameTimer()->SetSpeed( 0 );
+	// Discard any last diagnostics after the world and AI are torn down.
+	if ( IScene *pScene = Scene() )
+	{
+		pScene->SetLiveMultiplayer( false );
+	}
 }
 
 bool CInterfaceMission::Init()
@@ -730,6 +750,7 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
                                     IScenarioTracker *_pScenarioTracker,
                                     int nPlayer )
 {
+	bCoopResultShown = false;
 	// clear previous chat input
 	while ( true )
 	{
@@ -766,6 +787,27 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
 
 	szButtonsBindSection = NStr::ToMBCS( MISSION_BUTTONS_BIND_SECTION );
 
+	// Where the time goes while a map loads. This function is the whole of it -
+	// one blocking call, no frames drawn in between - so a wall clock reading
+	// between its steps is all a breakdown needs, and the phases below are the
+	// units a complaint about a slow map can be attributed to: the database and
+	// terrain in LoadMap, the units in InitAfterMapLoad, the models and textures
+	// in LoadEverything.
+	//
+	// Always measured, because six clock reads against a load measured in seconds
+	// cost nothing and a log line saying which phase was slow is what a report
+	// from a player needs to carry. GetLongTickCount is steady_clock, so a
+	// machine correcting its time cannot produce a negative phase.
+	const uint64_t nLoadStartMs = GetLongTickCount();
+	uint64_t nPhaseStartMs = nLoadStartMs;
+	std::vector<std::pair<const char *, uint64_t>> loadPhases;
+	const auto MarkLoadPhase = [&loadPhases, &nPhaseStartMs]( const char *pszPhase )
+	{
+		const uint64_t nNowMs = GetLongTickCount();
+		loadPhases.push_back( std::make_pair( pszPhase, nNowMs - nPhaseStartMs ) );
+		nPhaseStartMs = nNowMs;
+	};
+
 	pMission = _pMap;
 	pTransceiver = _pTransceiver;
 
@@ -791,6 +833,8 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
 			else
 			{
 				CInterfaceMPLoading2D::SParams params;
+				const bool bCoop = pScenarioTracker->GetGameType() == IAIScenarioTracker::EGT_MULTI_COOP;
+				params.bCooperative = bCoop;
 
 				params.vMapAISize.x = pMapInfo->nNumPatchesX * AI_TILES_IN_PATCH * AI_TILE_SIZE;
 				params.vMapAISize.y = pMapInfo->nNumPatchesY * AI_TILES_IN_PATCH * AI_TILE_SIZE;
@@ -820,7 +864,8 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
 						player.wszName = scenarioPlayer.wszName;
 						player.nLevel = scenarioPlayer.nLevel;
 						player.wszRank = scenarioPlayer.wszRank;
-						player.nTeam = scenarioPlayer.nTeam;
+						player.nTeam = bCoop ? 0 : scenarioPlayer.nTeam;
+						player.dwColour = pScenarioTracker->GetPlayerColor( scenarioPlayer.nIndex ).dwColor;
 
 						if ( pMPConsts && scenarioPlayer.nCountry >= 0 && scenarioPlayer.nCountry < pMPConsts->sides.size() )
 						{
@@ -849,6 +894,25 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
 						else
 						{
 							player.vMinimapPos = VNULL2;
+						}
+					}
+				}
+				if ( bCoop )
+				{
+					// Map bots are presentation entries, never network participants.
+					for ( const auto &bot : NGameX::CollectCoopMapPlayers( pMapInfo ) )
+					{
+						params.players.push_back( CInterfaceMPLoading2D::SPlayer() );
+						CInterfaceMPLoading2D::SPlayer &player = params.players.back();
+						player.nPlayerIndex = bot.nPlayerIndex;
+						player.wszName = bot.wszName;
+						player.nTeam = 1;
+						player.dwColour = NGameX::COOP_BOT_COLOR;
+						player.vMinimapPos = bot.vMPStartPos;
+						const NDb::SPartyDependentInfo *pPartyInfo = pMapInfo->players[bot.nPlayerIndex].pPartyInfo;
+						if ( pPartyInfo )
+						{
+							player.pSideMinimapIcon = pPartyInfo->pMinimapKeyObjectIcon;
 						}
 					}
 				}
@@ -918,6 +982,7 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
 	pReinf->Init( pScreen, pWorld, pNotifications, pMapInfo->eSeason );
 
 	pSuperWeapon->Init( pScreen, pWorld, pMapInfo->eSeason );
+	MarkLoadPhase( "screens" );
 	//
 	if ( s_bDeepMapLoad )
 	{
@@ -931,6 +996,7 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
 		{
 			pProgress->Step(); // step 1
 		}
+		MarkLoadPhase( "ai_init" );
 
 		if ( pProgress )
 		{
@@ -941,6 +1007,7 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
 		{
 			pProgress->UnlockRange(); // step 2
 		}
+		MarkLoadPhase( "load_map" );
 
 		if ( pProgress )
 		{
@@ -955,10 +1022,12 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
 		{
 			pProgress->UnlockRange(); // step 3
 		}
+		MarkLoadPhase( "ai_after_map_load" );
 	}
 	else
 	{
 		pWorld->LoadMap( pMapInfo );
+		MarkLoadPhase( "load_map" );
 	}
 	//
 	if ( s_bDeepMapLoad )
@@ -1009,6 +1078,7 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
 
 	Singleton<IAILogic>()->PostMapLoad();
 	pWorld->Update();
+	MarkLoadPhase( "world_update" );
 
 	// загрузим всю графику до старта миссии
 	if ( pProgress )
@@ -1026,6 +1096,7 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
 	{
 		pProgress->UnlockRange(); // step 6
 	}
+	MarkLoadPhase( "load_graphics" );
 
 	Singleton<IStatSystem>()->UpdateEntry( "MapDesigner", NStr::ToMBCS( GET_TEXT_PRE( pMapInfo->, MapDesigner ) ) );
 
@@ -1049,6 +1120,40 @@ void CInterfaceMission::NewMission( const NDb::SMapInfo *_pMap,
 		}
 	}
 	Singleton<IMusicSystem>()->Init( pMapInfo->pMusic, 0 );
+
+	// The breakdown, as one line so that a run of several maps can be compared by
+	// reading the log rather than by instrumenting anything further. The map and
+	// its size in patches are on it because the complaint this exists to answer -
+	// that a map with many units loads slowly - is about a particular map, and a
+	// timing with no map named cannot be matched up with one.
+	//
+	// Written persistently, which is what puts it in log.txt as well as in the
+	// in-game console. Not through csSystem, which would reach the terminal here
+	// but only because CLogStream feeds DebugTrace, and that compiles away under
+	// _FINALRELEASE - the configuration a player's build is.
+	//
+	// stdout only when asked, since the game writes very little there and a
+	// profiling run is read from a terminal; --exit-after-load sets that variable.
+	{
+		std::string szPhases;
+		for ( size_t i = 0; i < loadPhases.size(); ++i )
+		{
+			szPhases += fmt::format(
+					"{}{} {:.3f}", i == 0 ? "" : ", ", loadPhases[i].first, float( loadPhases[i].second ) / 1000.0f );
+		}
+		const std::string szReport = fmt::format( "map load: {} {}x{} patches in {:.3f} s ({})",
+		                                          pMapInfo->GetDBID().ToString(),
+		                                          pMapInfo->nNumPatchesX,
+		                                          pMapInfo->nNumPatchesY,
+		                                          float( GetLongTickCount() - nLoadStartMs ) / 1000.0f,
+		                                          szPhases );
+		Singleton<IConsoleBuffer>()->WriteASCII( CONSOLE_STREAM_CONSOLE, szReport.c_str(), 0xffffffff, true );
+		if ( NGlobal::GetVar( "Mission.ReportLoadTime", 0 ) != 0 )
+		{
+			fmt::print( "{}\n", szReport );
+			fflush( stdout );
+		}
+	}
 }
 
 void CInterfaceMission::MakeScreen( const NDb::SMapInfo *pMapInfo, const NDb::SUIConstsB2 *pUIConsts )
@@ -1171,14 +1276,14 @@ void CInterfaceMission::MakeScreen( const NDb::SMapInfo *pMapInfo, const NDb::SU
 			{
 				for ( int i = 1;; ++i )
 				{
-					IWindow *pWnd = pSlotsWnd->GetChild( fmt::format( "Slot{:02d}", i ), true );
-					if ( !pWnd )
+					IWindow *pSlotWnd = pSlotsWnd->GetChild( fmt::format( "Slot{:02d}", i ), true );
+					if ( !pSlotWnd )
 					{
 						break;
 					}
 					int nX;
 					int nY;
-					pWnd->GetPlacement( &nX, &nY, 0, 0 );
+					pSlotWnd->GetPlacement( &nX, &nY, 0, 0 );
 					newActionButtonSlots.push_back( CVec2( nX, nY ) );
 				}
 			}
@@ -1382,7 +1487,8 @@ void CInterfaceMission::MakeScreen( const NDb::SMapInfo *pMapInfo, const NDb::SU
 			{
 				pMiniMap->LoadMap( pMapInfo->nNumPatchesX * AI_TILES_IN_PATCH * AI_TILE_SIZE,
 				                   pMapInfo->nNumPatchesY * AI_TILES_IN_PATCH * AI_TILE_SIZE,
-				                   Singleton<IAILogic>()->VIS_POWER() + 1 );
+				                   Singleton<IAILogic>()->VIS_POWER() + 1,
+				                   Scene()->IsLiveMultiplayer() );
 				pMiniMap->SetMaterial( pMapInfo->pMiniMap );
 				pMiniMap->ShowWindow( true );
 			}
@@ -1420,6 +1526,7 @@ void CInterfaceMission::MakeScreen( const NDb::SMapInfo *pMapInfo, const NDb::SU
 			CTRect<float> rect = pMultifunctionWnd->GetWindowRect();
 			fViewportBottom = rect.y1;
 		}
+		InitTransferPanel();
 
 		IWindow *pRightPanel = GetChildChecked<IWindow>( pScreen, "MissionActionsPanel", true );
 		if ( pRightPanel )
@@ -1451,6 +1558,11 @@ void CInterfaceMission::MakeScreen( const NDb::SMapInfo *pMapInfo, const NDb::SU
 			{
 				pScoreBoard->ShowWindow( true );
 			}
+		}
+		// This container holds only the reinforcement countdown and its prompt.
+		if ( IWindow *pReinfHint = pScreen->GetChild( "ReinfRecycleHint", true ) )
+		{
+			pReinfHint->ShowWindow( pScenarioTracker->IsMultiplayer() && pScenarioTracker->GetAddReinfsWithTimer() );
 		}
 
 		chatInput.pPanel = GetChildChecked<IWindow>( pScreen, "ChatInputPanel", true );
@@ -1513,15 +1625,6 @@ void CInterfaceMission::MsgReinfMode( const SGameMessage &msg )
 	else
 	{
 		SetActionMode( EAM_REINF );
-	}
-}
-
-void CInterfaceMission::MsgBadWeather( const SGameMessage &msg )
-{
-	bool bBadWeather = msg.nParam1;
-	if ( pReinf )
-	{
-		pReinf->BadWeather( bBadWeather );
 	}
 }
 
@@ -1632,6 +1735,7 @@ void CInterfaceMission::MultifunctionPanelMinimize()
 		NInput::PostEvent( "mission_reinf_panel_minimize_move", 0, 0 );
 		NInput::PostEvent( "mission_minimap_panel_minimize_move", 0, 0 );
 		bMultifunctionPanelMinimized = true;
+		OnTransferClose();
 		if ( pMinimizeBtn )
 		{
 			pMinimizeBtn->SetState( 1 );
@@ -1650,12 +1754,222 @@ void CInterfaceMission::MultifunctionPanelMaximize()
 		NInput::PostEvent( "mission_reinf_panel_maximize_move", 0, 0 );
 		NInput::PostEvent( "mission_minimap_panel_maximize_move", 0, 0 );
 		bMultifunctionPanelMinimized = false;
+		UpdateTransferPanel();
 		if ( pMinimizeBtn )
 		{
 			pMinimizeBtn->SetState( 0 );
 			pMinimizeBtn->Enable( false );
 		}
 	}
+}
+
+void CInterfaceMission::InitTransferPanel()
+{
+	if ( !pScreen || !pScenarioTracker || pScenarioTracker->GetGameType() == IAIScenarioTracker::EGT_SINGLE ||
+	     NGlobal::GetVar( "History.Playing", 0 ) != 0 )
+	{
+		return;
+	}
+
+	// Separate resources avoid replacing a mod's mission screen or its existing HUD controls.
+	const NDb::SWindowMSButton *pButtonDesc =
+			NDb::Get<NDb::SWindowMSButton>( CDBID( "UI/Game/Mission/UnitTransfer/Toggle_WindowMSButton.xdb" ) );
+	const NDb::SWindowSimple *pPanelDesc =
+			NDb::Get<NDb::SWindowSimple>( CDBID( "UI/Game/Mission/UnitTransfer/Panel_WindowSimple.xdb" ) );
+	if ( !pButtonDesc || !pPanelDesc )
+	{
+		return;
+	}
+	pTransferBtn = dynamic_cast<IButton *>( AddWindowCopy( pScreen, pButtonDesc ) );
+	pTransferPanel = AddWindowCopy( pScreen, pPanelDesc );
+	if ( pTransferPanel )
+	{
+		pTransferPlayers = dynamic_cast<IScrollableContainer *>( pTransferPanel->GetChild( "TransferPlayers", true ) );
+	}
+	bTransferPanelOpen = false;
+	UpdateTransferPanel();
+}
+
+void CInterfaceMission::UpdateTransferPanel()
+{
+	if ( !pTransferBtn || !pTransferPanel || !pTransferPlayers )
+	{
+		return;
+	}
+
+	std::vector<int> players;
+	const int nLocalPlayer = pScenarioTracker->GetLocalPlayer();
+	// Spectator and early initialization states may not have a local player yet.
+	const bool bLocalPlayerValid = nLocalPlayer >= 0 && nLocalPlayer < pScenarioTracker->GetNPlayers();
+	const int nSide = bLocalPlayerValid ? pScenarioTracker->GetPlayerSide( nLocalPlayer ) : -1;
+	const IScenarioTracker::SMultiplayerInfo *pInfo = pScenarioTracker->GetMultiplayerInfo();
+	if ( pInfo && bLocalPlayerValid && pScenarioTracker->GetGameType() != IAIScenarioTracker::EGT_SINGLE &&
+	     pScenarioTracker->IsPlayerPresent( nLocalPlayer ) && nSide >= 0 && nSide < 2 &&
+	     NGlobal::GetVar( "History.Playing", 0 ) == 0 )
+	{
+		for ( const IScenarioTracker::SMultiplayerInfo::SPlayer &player : pInfo->players )
+		{
+			if ( player.nIndex >= 0 && player.nIndex < pScenarioTracker->GetNPlayers() && player.nIndex != nLocalPlayer &&
+			     pScenarioTracker->IsPlayerPresent( player.nIndex ) &&
+			     pScenarioTracker->GetPlayerSide( player.nIndex ) == nSide )
+			{
+				players.push_back( player.nIndex );
+			}
+		}
+	}
+
+	if ( players != transferPlayers )
+	{
+		pTransferPlayers->RemoveItems();
+		transferPlayers = players;
+		const NDb::SWindowSimple *pRowDesc =
+				NDb::Get<NDb::SWindowSimple>( CDBID( "UI/Game/Mission/UnitTransfer/Row_WindowSimple.xdb" ) );
+		if ( pRowDesc )
+		{
+			IWindow *pLastRow = nullptr;
+			for ( int nPlayer : transferPlayers )
+			{
+				IWindow *pRow = AddWindowCopy( pTransferPlayers, pRowDesc );
+				if ( !pRow )
+				{
+					continue;
+				}
+				IWindow *pConfirm = pRow->GetChild( "TransferConfirm", true );
+				ITextView *pName = dynamic_cast<ITextView *>( pRow->GetChild( "TransferName", true ) );
+				if ( pConfirm )
+				{
+					pConfirm->SetName( fmt::format( "TransferPlayer_{}", nPlayer ) );
+				}
+				if ( pName )
+				{
+					pName->SetName( fmt::format( "TransferName_{}", nPlayer ) );
+					for ( const IScenarioTracker::SMultiplayerInfo::SPlayer &player : pInfo->players )
+					{
+						if ( player.nIndex == nPlayer )
+						{
+							const uint32_t dwColor = pScenarioTracker->GetPlayerColor( nPlayer ).dwColor;
+							pName->SetText( pName->GetDBText() + NStr::ToUnicode( fmt::format( "<color={:08X}>", dwColor ) ) +
+							                player.wszName );
+							break;
+						}
+					}
+				}
+				pTransferPlayers->PushBack( pRow, false );
+				pLastRow = pRow;
+			}
+			pTransferPlayers->Update();
+			IWindow *pScrollBar = pTransferPlayers->GetChild( "TransferScrollBar", true );
+			const auto *pPanelDesc = dynamic_cast<const NDb::SWindow *>( pTransferPanel->GetDesc() );
+			const auto *pListDesc = dynamic_cast<const NDb::SWindow *>( pTransferPlayers->GetDesc() );
+			const auto *pListShared =
+					dynamic_cast<const NDb::SWindowScrollableContainerShared *>( pTransferPlayers->GetSharedDesc() );
+			if ( pScrollBar && pPanelDesc && pListDesc && pListShared && pListShared->pBorder )
+			{
+				// Resource sizes are maxima, not the last resized dimensions. Measure the laid-out rows,
+				// preserving the header and bottom border while removing unused height and scrollbar space.
+				const CVec2 vMaxListSize = pListDesc->placement.size.Get();
+				const float fContentHeight = pLastRow ? pLastRow->GetPlacement().y2 : 0;
+				const bool bScroll = fContentHeight > vMaxListSize.y;
+				const float fListHeight = (std::min)( fContentHeight, vMaxListSize.y );
+				const float fListWidth = bScroll ? vMaxListSize.x : pListShared->pBorder->placement.size.Get().x;
+				const CVec2 vPanelSize = pPanelDesc->placement.size.Get() - vMaxListSize + CVec2( fListWidth, fListHeight );
+				// Hide before resizing: a compact list can be shorter than the two scrollbar arrow buttons.
+				pScrollBar->ShowWindow( false );
+				pTransferPlayers->SetPlacement( 0, 0, fListWidth, fListHeight, EWPF_SIZE_X | EWPF_SIZE_Y );
+				pTransferPanel->SetPlacement( 0, 0, vPanelSize.x, vPanelSize.y, EWPF_SIZE_X | EWPF_SIZE_Y );
+				pTransferPlayers->Update();
+				pTransferPlayers->ResetScroller();
+				pScrollBar->ShowWindow( bScroll );
+			}
+		}
+	}
+
+	const bool bVisible = !transferPlayers.empty() && pMultifunctionWnd && pMultifunctionWnd->IsVisible() &&
+	                      !bMultifunctionPanelMinimized && !bMovieMode && !bScriptMoivie &&
+	                      !( chatInput.pPanel && chatInput.pPanel->IsVisible() );
+	if ( !bVisible )
+	{
+		bTransferPanelOpen = false;
+	}
+	pTransferBtn->ShowWindow( bVisible );
+	pTransferPanel->ShowWindow( bVisible && bTransferPanelOpen );
+	// Keep the optional resource's native direction icons in step with the panel state.
+	if ( IWindow *pArrow = pTransferBtn->GetChild( "TransferArrowRight", true ) )
+	{
+		pArrow->ShowWindow( !bTransferPanelOpen );
+	}
+	if ( IWindow *pArrow = pTransferBtn->GetChild( "TransferArrowLeft", true ) )
+	{
+		pArrow->ShowWindow( bTransferPanelOpen );
+	}
+	if ( bVisible )
+	{
+		// Track the actual HUD rectangle, including resolution changes and its slide animation.
+		const CTRect<float> hud = pMultifunctionWnd->GetWindowRect();
+		const CTRect<float> screen = pScreen->GetWindowRect();
+		const auto moveWindow = []( IWindow *pWnd, float fX, float fY )
+		{
+			const CTRect<int> position = pWnd->GetPlacement();
+			if ( position.x1 != fX || position.y1 != fY )
+			{
+				pWnd->SetPlacement( fX, fY, 0, 0, EWPF_POS_X | EWPF_POS_Y );
+			}
+		};
+		// The portrait frame sits slightly lower than the multifunction panel. Follow its top with a small gap.
+		IWindow *pAppearance = pScreen->GetChild( "AppearancePanel", true );
+		const float fButtonX = hud.x1 - screen.x1 - 115;
+		const float fButtonBottom = ( pAppearance ? pAppearance->GetWindowRect().y1 : hud.y1 ) - screen.y1 - 2;
+		const CTRect<int> buttonPlacement = pTransferBtn->GetPlacement();
+		moveWindow( pTransferBtn, fButtonX, fButtonBottom - buttonPlacement.Height() );
+		// Keep the panel immediately beside the button, with both lower borders aligned as the HUD moves.
+		moveWindow( pTransferPanel,
+		            fButtonX + buttonPlacement.Width() + 2,
+		            fButtonBottom - pTransferPanel->GetPlacement().Height() );
+		const bool bCanTransfer = pWorld && pWorld->HasTransferSelection();
+		for ( int nPlayer : transferPlayers )
+		{
+			IWindow *pConfirm = pTransferPanel->GetChild( fmt::format( "TransferPlayer_{}", nPlayer ), true );
+			if ( pConfirm )
+			{
+				pConfirm->Enable( bCanTransfer );
+			}
+		}
+	}
+}
+
+bool CInterfaceMission::OnTransferToggle()
+{
+	UpdateTransferPanel();
+	if ( pTransferBtn && pTransferBtn->IsVisible() )
+	{
+		bTransferPanelOpen = !bTransferPanelOpen;
+		UpdateTransferPanel();
+	}
+	return true;
+}
+
+bool CInterfaceMission::OnTransferClose()
+{
+	bTransferPanelOpen = false;
+	UpdateTransferPanel();
+	return true;
+}
+
+bool CInterfaceMission::OnTransferPlayer( const std::string &szSender )
+{
+	UpdateTransferPanel();
+	if ( pWorld && pTransferPanel && pTransferPanel->IsVisible() )
+	{
+		for ( int nPlayer : transferPlayers )
+		{
+			if ( szSender == fmt::format( "TransferPlayer_{}", nPlayer ) )
+			{
+				pWorld->TransferSelectedUnits( nPlayer );
+				break;
+			}
+		}
+	}
+	return true;
 }
 
 void CInterfaceMission::BlinkActionButton( int nButton, bool bOn )
@@ -1754,6 +2068,10 @@ void CInterfaceMission::MsgTestCommand( const SGameMessage &msg )
 
 void CInterfaceMission::SetWarForVisibility( const bool _bShowWarFog )
 {
+	if ( !_bShowWarFog && Scene()->IsLiveMultiplayer() )
+	{
+		return;
+	}
 	if ( _bShowWarFog != bShowWarFog )
 	{
 		bShowWarFog = _bShowWarFog;
@@ -1785,7 +2103,7 @@ void CInterfaceMission::UpdateChatAbs( NTimer::STime nDeltaTime )
 	}
 
 	IScenarioTracker *pST = Singleton<IScenarioTracker>();
-	if ( pST->GetGameType() == IScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+	if ( pST->IsMultiplayer() )
 	{
 		while ( true )
 		{
@@ -1889,11 +2207,16 @@ void CInterfaceMission::UpdateWarFog( NTimer::STime nGameTime, bool bFirst, bool
 	bool bWarFogUpdated = false;
 	if ( bShowWarFog )
 	{
+		// A local intensity of 255 removes terrain fog even when the AI keeps units concealed.
+		const bool bLive = Scene()->IsLiveMultiplayer();
+		const int nMinValue = bLive ? DEFAULT_WARFOG_MIN_VALUE : WARFOG_MIN_VALUE;
+		const int nBorderWidth = bLive ? DEFAULT_WARFOG_HARD_RECT_WIDTH : WARFOG_HARD_RECT_WIDTH;
+		const int nUpdatePeriod = bLive ? DEFAULT_WARFOG_UPDATE_PERIOD : WARFOG_UPDATE_PERIOD;
 		NTimer::STime timeCurrent = GameTimer()->GetGameTime();
 
 		float fBlend = 0;
 
-		if ( bFirst || bForced || timeCurrent > timeLastWarFogUpdate + WARFOG_UPDATE_PERIOD )
+		if ( bFirst || bForced || timeCurrent > timeLastWarFogUpdate + nUpdatePeriod )
 		{
 			bWarFogUpdated = Singleton<IAILogic>()->GetMiniMapWarForInfo( &pWarFogInfo, bNeedWarFogRecalc || bFirst );
 			if ( bWarFogUpdated )
@@ -1924,18 +2247,17 @@ void CInterfaceMission::UpdateWarFog( NTimer::STime nGameTime, bool bFirst, bool
 
 		if ( !bWarFogUpdated && !bFirst )
 		{
-			fBlend = Clamp( 1.0f * ( timeCurrent - timeLastWarFogUpdate ) / WARFOG_UPDATE_PERIOD, 0.0f, 1.0f );
+			fBlend = Clamp( 1.0f * ( timeCurrent - timeLastWarFogUpdate ) / nUpdatePeriod, 0.0f, 1.0f );
 		}
 		else
 		{
 			const int nWarFogX = 0;
 			const int nWarFogY = 0;
 
-			const int nWarFogDefault = WARFOG_MIN_VALUE;
 			CArray2D<uint8_t> sceneWarFogInfo;
 			sceneWarFogInfo.SetSizes( nWarFogSize + 1, nWarFogSize + 1 );
 			// зальем всю карту
-			sceneWarFogInfo.FillEvery( nWarFogDefault );
+			sceneWarFogInfo.FillEvery( nMinValue );
 			// заполним игровой участок
 			if ( bFirst )
 			{
@@ -1949,7 +2271,7 @@ void CInterfaceMission::UpdateWarFog( NTimer::STime nGameTime, bool bFirst, bool
 					for ( int y = 0; y < pWarFogInfo->GetSizeY(); ++y )
 					{
 						sceneWarFogInfo[y + nWarFogY][x + nWarFogX] =
-								WARFOG_MIN_VALUE + ( 255 - WARFOG_MIN_VALUE ) * ( *pWarFogInfo )[y][x] / nVisPower;
+								nMinValue + ( 255 - nMinValue ) * ( *pWarFogInfo )[y][x] / nVisPower;
 					}
 				}
 			}
@@ -1960,9 +2282,9 @@ void CInterfaceMission::UpdateWarFog( NTimer::STime nGameTime, bool bFirst, bool
 
 			// заполним бордюр
 			int nDensity = 0;
-			for ( int i = 0; i < WARFOG_HARD_RECT_WIDTH; ++i )
+			for ( int i = 0; i < nBorderWidth; ++i )
 			{
-				nDensity = WARFOG_MIN_VALUE * i / ( WARFOG_HARD_RECT_WIDTH - 1 );
+				nDensity = nMinValue * i / ( nBorderWidth - 1 );
 				for ( int x = i; x <= nMapSizeX - i; ++x )
 				{
 					sceneWarFogInfo[i][x] = nDensity;
@@ -1983,7 +2305,19 @@ void CInterfaceMission::UpdateWarFog( NTimer::STime nGameTime, bool bFirst, bool
 
 bool CInterfaceMission::StepLocal( bool bAppActive )
 {
-	std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+	// This was Nival's Sleep( 1 ), uncommented, on every mission frame. Nothing in
+	// the engine raises the Windows timer resolution, so it slept until the next
+	// tick, which on the single-core machines of the time reads as making room for
+	// the resource loader, sound and network threads rather than as a frame budget.
+	// On Linux it costs 1.06 ms of every frame, and on a mission frame that is
+	// already doing 14 ms of work it buys nothing.
+	//
+	// A yield keeps the first part: any thread that is ready runs before this one
+	// carries on, and with nothing ready it returns at once. The other thing a
+	// sleep here could do, keep an idle loop from spinning, is not this one's job:
+	// CInterfaceScreenBase::Step returns before calling StepLocal when the window is
+	// inactive, and the outer loop in RunGame sleeps 40 ms in that case.
+	std::this_thread::yield();
 
 	if ( IsValid( pTransceiver ) )
 	{
@@ -2084,6 +2418,7 @@ bool CInterfaceMission::StepLocal( bool bAppActive )
 		if ( pScenarioTracker && pScenarioTracker->GetGameType() != IAIScenarioTracker::EGT_SINGLE )
 		{
 			UpdateMultiplayerScoreBoard();
+			UpdateTransferPanel();
 		}
 
 		if ( pMiniMap )
@@ -2123,7 +2458,7 @@ bool CInterfaceMission::StepLocal( bool bAppActive )
 
 			Singleton<IAILogic>()->GetMiniMapUnitsInfo( s_unitsForMiniMap );
 
-			if ( fabs( vCameraLine.z ) < FP_EPSILON )
+			if ( std::fabs( vCameraLine.z ) < FP_EPSILON )
 			{
 				pMiniMap->SetUnits( s_unitsForMiniMap );
 			}
@@ -2162,14 +2497,14 @@ bool CInterfaceMission::StepLocal( bool bAppActive )
 			}
 		}
 
-		const NTimer::STime nCurrentTime = GameTimer()->GetGameTime();
-		const NTimer::STime nDeltaTime = nCurrentTime - nLastStepTime;
+		const NTimer::STime nNowTime = GameTimer()->GetGameTime();
+		const NTimer::STime nDeltaTime = nNowTime - nLastStepTime;
 
-		UpdateWarFog( nCurrentTime, false, false );
+		UpdateWarFog( nNowTime, false, false );
 
 		UpdateChat( nDeltaTime );
 
-		nLastStepTime = nCurrentTime;
+		nLastStepTime = nNowTime;
 
 		if ( pNotifications )
 		{
@@ -2308,20 +2643,25 @@ void CInterfaceMission::UpdateMultiplayerScoreBoard()
 		pTimeRemaining->SetText( NStr::ToUnicode( fmt::format( "{}:{:02}:{:02}", hours, minutes, seconds ) ) );
 	}
 
-	ITextView *timeForNextReinf = GetChildChecked<ITextView>( pScreen, "RecycleHintTime", true );
-	if ( timeForNextReinf != nullptr )
+	const bool bShowReinfTimer = pScenarioTracker->GetAddReinfsWithTimer();
+	if ( IWindow *pReinfHint = pScreen->GetChild( "ReinfRecycleHint", true ) )
 	{
-		int totalSeconds = pScenarioTracker->GetReinforcementXP( pScenarioTracker->GetLocalPlayer(), NDb::_RT_NONE );
-
-		int minutes = totalSeconds / 60;
-		int seconds = totalSeconds % 60;
-
-		timeForNextReinf->SetText( NStr::ToUnicode(
-				fmt::format( "<center><font size = 16pt outlinesize = 1 outlinecolor = black forcefontsize = 1>{}:{:02}",
-		                 minutes,
-		                 seconds ) ) );
-
-		timeForNextReinf->ShowWindow( true );
+		pReinfHint->ShowWindow( bShowReinfTimer );
+	}
+	ITextView *timeForNextReinf = GetChildChecked<ITextView>( pScreen, "RecycleHintTime", true );
+	if ( timeForNextReinf )
+	{
+		timeForNextReinf->ShowWindow( bShowReinfTimer );
+	}
+	if ( timeForNextReinf && bShowReinfTimer )
+	{
+		const int totalSeconds = pScenarioTracker->GetReinforcementXP( pScenarioTracker->GetLocalPlayer(), NDb::_RT_NONE );
+		// A negative recycle time means no future reinforcement credit, not a countdown.
+		const std::wstring wszTime =
+				totalSeconds < 0 ? L"<val REINFORCEMENT_TIMER_NEVER>"
+												 : NStr::ToUnicode( fmt::format( "{}:{:02}", totalSeconds / 60, totalSeconds % 60 ) );
+		timeForNextReinf->SetText( L"<center><font size = 16pt outlinesize = 1 outlinecolor = black forcefontsize = 1>" +
+		                           wszTime );
 
 		IWindow *parent = timeForNextReinf->GetParentWindow();
 		parent->ShowWindow( true );
@@ -2358,10 +2698,12 @@ void CInterfaceMission::UpdateMultiplayerScoreBoard()
 
 void CInterfaceMission::UpdateInterfacePause()
 {
-	PauseIntermission( pScenarioTracker &&
-	                   ( pScenarioTracker->GetGameType() == IAIScenarioTracker::EGT_SINGLE ||
-	                     NGlobal::GetVar( "History.Playing", 0 ) ) &&
-	                   ( !IsInFocus() /*&& !IsMoveSequence() */ ) );
+	// A finalized COOP result pauses the world like single player. Keep that pause
+	// through transient refocus while the result screen and mission are removed.
+	PauseIntermission( bCoopResultShown || ( pScenarioTracker &&
+	                                         ( pScenarioTracker->GetGameType() == IAIScenarioTracker::EGT_SINGLE ||
+	                                           NGlobal::GetVar( "History.Playing", 0 ) ) &&
+	                                         !IsInFocus() ) );
 }
 
 bool CInterfaceMission::IsScreenControl( const CVec2 &vPos ) const
@@ -2646,14 +2988,48 @@ void CInterfaceMission::AddAbilityButton( NDb::EUserAction eAction,
 
 void CInterfaceMission::MsgMultiplayerWin( const SGameMessage &msg )
 {
-	Singleton<IInterfaceState>()->SendCommandsToCloseAllIncluding( this );
-	NMainLoop::Command( ML_COMMAND_HIDE_ALL_UP_TO, "Mission" );
-	NMainLoop::Command( ML_COMMAND_HIDE_UNFOCUSED_SCREEN, "" );
-	NMainLoop::Command( ML_COMMAND_MP_STATISTICS, "" );
+	ShowMultiplayerResult( true );
 }
 
 void CInterfaceMission::MsgMultiplayerLoose( const SGameMessage &msg )
 {
+	ShowMultiplayerResult( false );
+}
+
+void CInterfaceMission::ShowMultiplayerResult( bool bWin )
+{
+	if ( pScenarioTracker && pScenarioTracker->IsCooperative() )
+	{
+		// The manager has already stopped lockstep, committed the result and saved
+		// the replay. A local UI event must never finish an active COOP mission.
+		CMPTransceiver *pMPTransceiver = dynamic_cast<CMPTransceiver *>( pTransceiver.GetPtr() );
+		// Surrender is a local defeat, not a script result for the whole team.
+		// EndGame releases the manager's owning CObj, invalidating this mission's CPtr.
+		// Accept defeat only after that network simulation ended or was released.
+		const bool bLocalDefeat = !bWin && !pScenarioTracker->IsMissionWon() && pMPTransceiver &&
+		                          ( !IsValid( pMPTransceiver ) || pMPTransceiver->IsGameEnded() );
+		if ( bCoopResultShown || pScenarioTracker->IsMissionActive() ||
+		     ( pScenarioTracker->GetScriptOutcome() < 0 && !bLocalDefeat ) )
+		{
+			return;
+		}
+		bCoopResultShown = true;
+		// Freeze game-time particles and pause SFX before starting the orbit. Camera,
+		// fade and outcome music use absolute time and continue while the world pauses.
+		UpdateInterfacePause();
+		// Keep the mission scene alive for the same camera orbit, music and fade as
+		// single player. Closing only overlays also handles an open objectives/menu.
+		NMainLoop::Command( ML_COMMAND_HIDE_ALL_UP_TO, "Mission" );
+		// Do not call UpdateWinLooseState here: resetting a build action can send
+		// a cancellation command after the synchronized result boundary.
+		if ( IWindow *pScreen = GetScreen() )
+		{
+			pScreen->ShowWindow( false );
+		}
+		NMainLoop::Command( ML_COMMAND_WIN_LOOSE, bWin ? "win" : "lose" );
+		return;
+	}
+
 	Singleton<IInterfaceState>()->SendCommandsToCloseAllIncluding( this );
 	NMainLoop::Command( ML_COMMAND_HIDE_ALL_UP_TO, "Mission" );
 	NMainLoop::Command( ML_COMMAND_HIDE_UNFOCUSED_SCREEN, "" );
@@ -3955,7 +4331,7 @@ bool CInterfaceMission::OnNotificationEventBtn( const std::string &szSender, boo
 bool CInterfaceMission::OnEnterPressed( uint16_t wKeyboardFlags )
 {
 	IScenarioTracker *pST = Singleton<IScenarioTracker>();
-	if ( pST->GetGameType() != IScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+	if ( !pST->IsMultiplayer() )
 	{
 		return true;
 	}
@@ -4055,6 +4431,15 @@ void CInterfaceMission::SendChat( const std::wstring &wszText, bool bTeam )
 
 void CInterfaceMission::FastMinimizePanels()
 {
+	bTransferPanelOpen = false;
+	if ( pTransferBtn )
+	{
+		pTransferBtn->ShowWindow( false );
+	}
+	if ( pTransferPanel )
+	{
+		pTransferPanel->ShowWindow( false );
+	}
 	NInput::PostEvent( "mission_multistate_panel_minimize_move_fast", 0, 0 );
 	NInput::PostEvent( "mission_appearance_panel_minimize_move_fast", 0, 0 );
 	NInput::PostEvent( "mission_action_panel_minimize_move_fast", 0, 0 );
@@ -4390,6 +4775,11 @@ int CInterfaceMission::operator&( IBinSaver &saver )
 	saver.Add( 81, &wszTooltipSlotUnit );
 	saver.Add( 82, &chatInput );
 	saver.Add( 83, &pObjectivesBlink );
+	saver.Add( 84, &pTransferBtn );
+	saver.Add( 85, &pTransferPanel );
+	saver.Add( 86, &pTransferPlayers );
+	saver.Add( 87, &transferPlayers );
+	saver.Add( 88, &bTransferPanelOpen );
 
 	return 0;
 }
@@ -4838,6 +5228,32 @@ void CICMission::PostCreate( CICMission::IInterface *pInterface )
 		return;
 	}
 
+	// A replay is watched as one of the players who were in it. The number comes
+	// from the console command or --replay-player as typed, and both the map's
+	// player list and the diplomacy are indexed by it, so a player the map does
+	// not have, or a slot that was empty in the recorded game, is refused here
+	// rather than played as.
+	if ( bReplay && nPlayerForWarFog >= 0 &&
+	     ( nPlayerForWarFog >= static_cast<int>( pMap->players.size() ) ||
+	       !pAIScenarioTracker->IsPlayerPresent( nPlayerForWarFog ) ) )
+	{
+		const auto message = fmt::format( "replay \"{}\" has no player {} to watch as; pick one who was in the game",
+		                                  szReplayFileName,
+		                                  nPlayerForWarFog );
+		fmt::print( "{}\n", message );
+		fflush( stdout );
+		Singleton<IConsoleBuffer>()->WriteASCII( CONSOLE_STREAM_CONSOLE, message.c_str(), 0xffffffff, true );
+		if ( NGlobal::GetVar( "Replay.ExitWhenFinished", 0 ) != 0 )
+		{
+			NMainLoop::Command( CreateICExitGame() );
+		}
+		else
+		{
+			NGlobal::ProcessCommand( L"menu" );
+		}
+		return;
+	}
+
 	if ( nPlayerForWarFog < 0 )
 	{
 		nPlayerForWarFog = pAIScenarioTracker->GetLocalPlayer();
@@ -4846,10 +5262,39 @@ void CICMission::PostCreate( CICMission::IInterface *pInterface )
 	{
 		pAIScenarioTracker->SetLocalPlayer( nPlayerForWarFog );
 	}
+	// The mission command knows whether it actually loaded a replay; local config cannot change this decision.
+	Scene()->SetLiveMultiplayer( pAIScenarioTracker->IsMultiplayer() && !bReplay );
+	if ( Scene()->IsLiveMultiplayer() )
+	{
+		NAIVisInfo::ClearLockProfiles();
+	}
 	pTrans->StartMission( pMap, Singleton<IAILogic>() );
 	pInterface->NewMission( pMap, pTrans, Singleton<IScenarioTracker>(), nPlayerForWarFog );
+	if ( bReplay )
+	{
+		// NewMission clears the previous mission's messages. Show the advisory once the replay HUD is ready.
+		if ( const auto *pHistory = dynamic_cast<const CCommandsHistory *>( pTrans->GetCheckSumLogger() ) )
+		{
+			pHistory->WarnIfReplayOutdated();
+		}
+	}
 
 	NMainLoop::PushInterface( pInterface );
+
+	// --exit-after-load. Here rather than anywhere else because every way of
+	// starting a mission arrives at this function, so one check covers --mission,
+	// --campaign, --replay and the menus alike, and NewMission above is the whole
+	// of the load.
+	//
+	// Queued, not acted on: the interface stack is thrown away by the exit
+	// command's own Exec, which the main loop reaches on its next drain of the
+	// queue. The loading screen's destructor has by now queued the "press a key"
+	// screen ahead of it, and that is harmless - the queue is drained in order
+	// within one StepApp, so the exit undoes it before a frame is drawn.
+	if ( NGlobal::GetVar( "Mission.ExitAfterLoad", 0 ) != 0 )
+	{
+		NMainLoop::Command( CreateICExitGame() );
+	}
 }
 
 void CICMission::Configure( const char *pszConfig )
@@ -5209,9 +5654,15 @@ REGISTER_VAR_EX( "chat_message_speed", NGlobal::VarIntHandler, &CHAT_MESSAGE_SPE
 REGISTER_VAR_EX( "chat_message_max_speed", NGlobal::VarIntHandler, &CHAT_MESSAGE_MAX_SPEED, 60, STORAGE_NONE );
 REGISTER_VAR_EX( "chat_message_interval", NGlobal::VarIntHandler, &CHAT_MESSAGE_INTERVAL, 5, STORAGE_NONE );
 
-REGISTER_VAR_EX( "warfog_update_period", NGlobal::VarIntHandler, &WARFOG_UPDATE_PERIOD, 1000, STORAGE_NONE );
-REGISTER_VAR_EX( "warfog_border_width", NGlobal::VarIntHandler, &WARFOG_HARD_RECT_WIDTH, 2, STORAGE_NONE );
-REGISTER_VAR_EX( "warfog_min_value", NGlobal::VarIntHandler, &WARFOG_MIN_VALUE, 128, STORAGE_NONE );
+REGISTER_VAR_EX(
+		"warfog_update_period", NGlobal::VarIntHandler, &WARFOG_UPDATE_PERIOD, DEFAULT_WARFOG_UPDATE_PERIOD, STORAGE_NONE );
+REGISTER_VAR_EX( "warfog_border_width",
+                 NGlobal::VarIntHandler,
+                 &WARFOG_HARD_RECT_WIDTH,
+                 DEFAULT_WARFOG_HARD_RECT_WIDTH,
+                 STORAGE_NONE );
+REGISTER_VAR_EX(
+		"warfog_min_value", NGlobal::VarIntHandler, &WARFOG_MIN_VALUE, DEFAULT_WARFOG_MIN_VALUE, STORAGE_NONE );
 
 REGISTER_VAR_EX( "mission_buttons_bind_section",
                  NGlobal::VarWStrHandler,

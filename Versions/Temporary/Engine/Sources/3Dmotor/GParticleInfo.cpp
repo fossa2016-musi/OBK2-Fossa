@@ -4,6 +4,7 @@
 #include "GParticleFilter.h"
 #include "GParticleFormat.h"
 #include "GParticleInfo.h"
+#include "Misc/DetMath.h"
 
 #include <cstdint>
 
@@ -105,7 +106,7 @@ struct SSinCosTableInit
 	{
 		for ( int k = 0; k < N_SIN_TABLE_PERIOD * 2 - 1; ++k )
 		{
-			fSinTable[k] = sin( k * FP_2PI / N_SIN_TABLE_PERIOD );
+			fSinTable[k] = NDetMath::Sin( k * FP_2PI / N_SIN_TABLE_PERIOD );
 		}
 	}
 } sinCosTable;
@@ -129,7 +130,7 @@ void CStandardParticleEffect::AddParticles( IParticleOutput *pRender )
 	}
 	pInfo.Refresh();
 	CParticlesInfo *pParticles = pInfo->GetValue();
-	if ( !pParticles )
+	if ( !pParticles || pParticles->nParticles == 0 )
 	{
 		return;
 	}
@@ -216,9 +217,9 @@ void CStandardParticleEffect::AddParticles( IParticleOutput *pRender )
 			if ( frame.fT >= part.nTStart && frame.fT < part.nTEnd && ( frame.bLastCycle || part.nTStart <= fCycleEnd ) &&
 			     ( fTStopGeneration < 0 || ( !frame.bLastCycle ) || part.nTStart < fTStopGeneration ) )
 			{
-				const SParticleFrame &frame = frames[nFrame];
+				const SParticleFrame &frameCur = frames[nFrame];
 				CVec3 pos;
-				part.pos.GetValue( frame.fT, &pos );
+				part.pos.GetValue( frameCur.fT, &pos );
 				if ( bDoWrap )
 				{
 					float fWrapSizeX = vWrap.x, fWrapSizeY = vWrap.y;
@@ -313,7 +314,7 @@ void CStandardParticleEffect::AddParticles( IParticleOutput *pRender )
 				continue;
 			}
 			++nDst;
-			const SParticleFrame &frame = frames[nFrame];
+			const SParticleFrame &frameCur = frames[nFrame];
 
 			float rot;
 			CVec2 scale;
@@ -322,15 +323,15 @@ void CStandardParticleEffect::AddParticles( IParticleOutput *pRender )
 			uint32_t dwColor;
 
 			float fFog = pWarFog[( nDst - 1 ) & nWarFogStepMask] * fFade;
-			part.color.GetValue( frame.fT, fFog, &dwColor );
+			part.color.GetValue( frameCur.fT, fFog, &dwColor );
 			if ( dwColor == 0 )
 			{
 				continue;
 			}
 
-			part.rot.GetValue( frame.fT, &rot );
-			part.scale.GetValue( frame.fT, &scale );
-			part.sprite.GetValue( frame.fT, &sprite );
+			part.rot.GetValue( frameCur.fT, &rot );
+			part.scale.GetValue( frameCur.fT, &scale );
+			part.sprite.GetValue( frameCur.fT, &sprite );
 			nSprite = sprite;
 			if ( nSprite >= textures.size() )
 			{
@@ -356,7 +357,7 @@ void CStandardParticleEffect::AddParticles( IParticleOutput *pRender )
 			//v[1].x = fPivotX + fScaleX;  v[1].y = fPivotY - fScaleY;
 			//v[2].x = fPivotX + fScaleX;  v[2].y = fPivotY + fScaleY;
 			//v[3].x = fPivotX - fScaleX;  v[3].y = fPivotY + fScaleY;
-			float fZShiftScale = fHalfScale * ( fabs( scale.x ) + fabs( scale.y ) );
+			float fZShiftScale = fHalfScale * ( std::fabs( scale.x ) + std::fabs( scale.y ) );
 			int nRnd = ( n * n + nFrame ) & 7, nRndStep = n | 1;
 
 			CVec3 pos = positions[nDst - 1];

@@ -3,6 +3,7 @@
 #include "3Dmotor/RectLayout.h"
 #include "Main/GameTimer.h"
 #include "Misc/Bresenham.h"
+#include "Misc/DetMath.h"
 #include "Misc/GeomMisc.h"
 #include "Misc/PlaneGeometry.h"
 #include "System/Commands.h"
@@ -19,8 +20,10 @@ REGISTER_SAVELOAD_CLASS( UISPECIFICB2, 0x15099C00, CMiniMapLayer );
 
 const float F_ANGLE_DELTA = 0.001f;
 const float F_BIG_UNIT_RADIUS = 5.0f;
-static int s_nDarkWarFogAlpha = 128;
-static int s_nLightWarFogAlpha = 0;
+static constexpr int DEFAULT_DARK_WARFOG_ALPHA = 128;
+static constexpr int DEFAULT_LIGHT_WARFOG_ALPHA = 0;
+static int s_nDarkWarFogAlpha = DEFAULT_DARK_WARFOG_ALPHA;
+static int s_nLightWarFogAlpha = DEFAULT_LIGHT_WARFOG_ALPHA;
 
 struct SMatrix2
 {
@@ -28,8 +31,8 @@ struct SMatrix2
 
 	SMatrix2( float fAngle )
 	{
-		float fSin = sin( fAngle );
-		float fCos = cos( fAngle );
+		float fSin = NDetMath::Sin( fAngle );
+		float fCos = NDetMath::Cos( fAngle );
 
 		m[0][0] = fCos;
 		m[0][1] = -fSin;
@@ -186,7 +189,7 @@ CWindowMiniMap::CWindowMiniMap()
 	AddObserver( "mission_win_mouse_move_emit", &CWindowMiniMap::MsgMouseMoveEmit );
 }
 
-void CWindowMiniMap::LoadMap( const int nWidth, const int nHeight, const int _nWarFogLevel )
+void CWindowMiniMap::LoadMap( const int nWidth, const int nHeight, const int _nWarFogLevel, bool bLiveMultiplayer )
 {
 	bNeedScreenToMapRefresh = true;
 	vOldDir = VNULL2;
@@ -194,11 +197,13 @@ void CWindowMiniMap::LoadMap( const int nWidth, const int nHeight, const int _nW
 	fMapHeight = nHeight;
 	fAspect = fMapWidth / fMapHeight;
 	const int nWarFogLevel = (std::max)( 2, _nWarFogLevel );
+	// Local opacity preferences must not make unseen terrain appear visible in a live match.
+	const int nDarkAlpha = bLiveMultiplayer ? DEFAULT_DARK_WARFOG_ALPHA : s_nDarkWarFogAlpha;
+	const int nLightAlpha = bLiveMultiplayer ? DEFAULT_LIGHT_WARFOG_ALPHA : s_nLightWarFogAlpha;
 	warFogColors.resize( nWarFogLevel );
 	for ( int i = 0; i < nWarFogLevel; ++i )
 	{
-		warFogColors[i] = NGfx::SPixel8888(
-				0, 0, 0, s_nDarkWarFogAlpha - i * ( s_nDarkWarFogAlpha - s_nLightWarFogAlpha ) / ( nWarFogLevel - 1 ) );
+		warFogColors[i] = NGfx::SPixel8888( 0, 0, 0, nDarkAlpha - i * ( nDarkAlpha - nLightAlpha ) / ( nWarFogLevel - 1 ) );
 	}
 
 	// matrix calculation
@@ -235,10 +240,10 @@ void CWindowMiniMap::SetBaseRotableParams()
 	{
 		float a1 = ( vMax.y - vMin.y ) * 0.5f;
 		float a2 = ( vMax.x - vMin.x ) * 0.5f;
-		float maxsize = sqrt( 2.0f ) * (std::max)( a1, a2 );
+		float maxsize = std::sqrt( 2.0f ) * (std::max)( a1, a2 );
 
-		vRotableCenter.x = sqrt( 2.0f ) * a2;
-		vRotableCenter.y = sqrt( 2.0f ) * a1;
+		vRotableCenter.x = std::sqrt( 2.0f ) * a2;
+		vRotableCenter.y = std::sqrt( 2.0f ) * a1;
 	}
 	if ( vRotableCenter.x == 0.0f && vRotableCenter.y == 0.0f )
 	{
@@ -555,10 +560,10 @@ void CWindowMiniMap::Visit( struct IUIVisitor *pVisitor )
 	{
 		if ( !bRotable )
 		{
-			const CTRect<float> rectTexture = CTRect<float>( 0.0f, 0.0f, pTmpTexture->nWidth, pTmpTexture->nHeight );
+			const CTRect<float> rectWholeTexture = CTRect<float>( 0.0f, 0.0f, pTmpTexture->nWidth, pTmpTexture->nHeight );
 
 			CRectLayout rects;
-			rects.AddRect( vPos.x, vPos.y, vSize.x, vSize.y, rectTexture, 0xFFFFFFFF );
+			rects.AddRect( vPos.x, vPos.y, vSize.x, vSize.y, rectWholeTexture, 0xFFFFFFFF );
 			VirtualToScreen( &rects );
 			pVisitor->VisitUIRect( pTmpTexture, 3, rects );
 		}
@@ -619,9 +624,9 @@ void CWindowMiniMap::Visit( struct IUIVisitor *pVisitor )
 			VirtualToScreen( &sPos[3] );
 
 			{
-				const CTRect<float> rectTexture =
+				const CTRect<float> rectWholeTexture =
 						CTRect<float>( 1.0f, 1.0f, pTmpTexture->nWidth - 1.0f, pTmpTexture->nHeight - 1.0f );
-				pVisitor->VisitUIRect( pTmpTexture, 3, sPos, sColors, rectTexture );
+				pVisitor->VisitUIRect( pTmpTexture, 3, sPos, sColors, rectWholeTexture );
 			}
 
 			if ( pRotableForegroundTexture )
@@ -632,10 +637,14 @@ void CWindowMiniMap::Visit( struct IUIVisitor *pVisitor )
 	}
 	CRectLayout rects;
 	{
-		const CTRect<float> rectTexture =
+		const CTRect<float> rectWholeTexture =
 				CTRect<float>( 0.0f, 0.0f, pInstance->placement.size.Get().x, pInstance->placement.size.Get().y );
-		rects.AddRect(
-				vPos.x, vPos.y, pInstance->placement.size.Get().x, pInstance->placement.size.Get().y, rectTexture, 0xFFFFFFFF );
+		rects.AddRect( vPos.x,
+		               vPos.y,
+		               pInstance->placement.size.Get().x,
+		               pInstance->placement.size.Get().y,
+		               rectWholeTexture,
+		               0xFFFFFFFF );
 		VirtualToScreen( &rects );
 		//{ update WarFog data
 		//}
@@ -654,16 +663,17 @@ void CWindowMiniMap::Visit( struct IUIVisitor *pVisitor )
 
 		CVec2 vMarkerPos;
 		MapToScreen( marker.vPos, &vMarkerPos );
-		const CTRect<float> rectTexture = CTRect<float>( 0.0f, 0.0f, marker.pTexture->nWidth, marker.pTexture->nHeight );
-		CRectLayout rects;
-		rects.AddRect( vPos.x + vMarkerPos.x - marker.vTexturePoint.x,
-		               vPos.y + vMarkerPos.y - marker.vTexturePoint.y,
-		               marker.pTexture->nWidth,
-		               marker.pTexture->nHeight,
-		               rectTexture,
-		               0xFFFFFFFF );
-		VirtualToScreen( &rects );
-		pVisitor->VisitUIRect( marker.pTexture, 3, rects );
+		const CTRect<float> rectWholeTexture =
+				CTRect<float>( 0.0f, 0.0f, marker.pTexture->nWidth, marker.pTexture->nHeight );
+		CRectLayout rectsMarker;
+		rectsMarker.AddRect( vPos.x + vMarkerPos.x - marker.vTexturePoint.x,
+		                     vPos.y + vMarkerPos.y - marker.vTexturePoint.y,
+		                     marker.pTexture->nWidth,
+		                     marker.pTexture->nHeight,
+		                     rectWholeTexture,
+		                     0xFFFFFFFF );
+		VirtualToScreen( &rectsMarker );
+		pVisitor->VisitUIRect( marker.pTexture, 3, rectsMarker );
 	}
 
 	pVisitor->VisitUITextureRect( pFiguresLayer, 3, rects );
@@ -770,7 +780,7 @@ void CWindowMiniMap::MakeTransformParams( const CVec2 &vPoint00,
 void CWindowMiniMap::MakeRotableTransformParams( const CVec2 &vDirView )
 {
 	bNeedScreenToMapRefresh = true;
-	float fAngleView = atan2( vDirView.y, vDirView.x ) - FP_PI2;
+	float fAngleView = NDetMath::ATan2( vDirView.y, vDirView.x ) - FP_PI2;
 	float fDeltaAngle = fabsf( fAngleView - fPrevRotableAngle );
 	if ( fDeltaAngle < F_ANGLE_DELTA )
 	{
@@ -946,16 +956,9 @@ void CWindowMiniMap::SetUnits( const std::vector<SMiniMapUnitInfo> &vUnits )
 
 void CWindowMiniMap::SetWarFog( const CArray2D<uint8_t> *pWarFogInfo )
 {
-	if ( NGlobal::GetVar( "m1", 0 ).GetFloat() == 1 )
-	{
-		pWarFog = pWarFogInfo;
-		UpdateWarFog();
-	}
-	else
-	{
-		warFog = *pWarFogInfo;
-		UpdateWarFog();
-	}
+	// Viewport rotation redraws the layer after the caller's visibility snapshot can expire.
+	warFog = *pWarFogInfo;
+	UpdateWarFog();
 }
 
 void CWindowMiniMap::SetMarkers( const std::vector<SMarker> &_markers )
@@ -1200,6 +1203,7 @@ void CWindowMiniMap::AfterLoad()
 	if ( NGlobal::GetVar( "m1", 0 ).GetFloat() != 0 )
 	{
 		MakeMaskMimimap();
+		UpdateWarFog();
 	}
 }
 
@@ -1246,6 +1250,8 @@ int CWindowMiniMap::operator&( IBinSaver &saver )
 	else
 	{
 		saver.Add( 27, &fAdditionalScale );
+		// M1 uses field 27 for the scale. Older saves repopulate visibility on the next mission update.
+		saver.Add( 38, &warFog );
 	}
 
 	saver.Add( 29, &fPrevRotableAngle );
@@ -1274,7 +1280,12 @@ int CWindowMiniMap::operator&( IBinSaver &saver )
 
 START_REGISTER( MiniMapCommands )
 
-REGISTER_VAR_EX( "minimap_dark_warfog_alpha", NGlobal::VarIntHandler, &s_nDarkWarFogAlpha, 128, STORAGE_NONE );
-REGISTER_VAR_EX( "minimap_light_warfog_alpha", NGlobal::VarIntHandler, &s_nLightWarFogAlpha, 0, STORAGE_NONE );
+REGISTER_VAR_EX(
+		"minimap_dark_warfog_alpha", NGlobal::VarIntHandler, &s_nDarkWarFogAlpha, DEFAULT_DARK_WARFOG_ALPHA, STORAGE_NONE );
+REGISTER_VAR_EX( "minimap_light_warfog_alpha",
+                 NGlobal::VarIntHandler,
+                 &s_nLightWarFogAlpha,
+                 DEFAULT_LIGHT_WARFOG_ALPHA,
+                 STORAGE_NONE );
 
 FINISH_REGISTER

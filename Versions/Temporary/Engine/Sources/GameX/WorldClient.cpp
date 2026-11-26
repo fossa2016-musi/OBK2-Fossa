@@ -13,6 +13,7 @@
 #include "GameXClassIDs.h"
 #include "GetConsts.h"
 #include "InterfaceState.h"
+#include "Misc/DetMath.h"
 #include "Misc/StrProc.h"
 #include "Misc/Win32Random.h"
 #include "port/wordpack.h"
@@ -33,6 +34,7 @@
 
 #include "GameX_export.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -152,7 +154,7 @@ static bool ProjectWorldPointToScreen( CVec2 *pScreenPos,
 	CVec4 vProjected;
 	transform.Get().forward.RotateHVector( &vProjected, vWorldPos );
 
-	const float fW = fabs( vProjected.w );
+	const float fW = std::fabs( vProjected.w );
 	if ( fW < 0.000001f )
 	{
 		return false;
@@ -358,11 +360,11 @@ void CWorldClient::SUISelection::CalcTargetState( const CVec2 &vMovePos,
                                                   const CVec2 &vStartRotatePos,
                                                   const CVec2 &vFinishRotatePos )
 {
-	float fStartAngle = atan2f( vStartRotatePos.y - vMovePos.y, vStartRotatePos.x - vMovePos.x );
-	float fFinishAngle = atan2f( vFinishRotatePos.y - vMovePos.y, vFinishRotatePos.x - vMovePos.x );
+	float fStartAngle = NDetMath::ATan2( vStartRotatePos.y - vMovePos.y, vStartRotatePos.x - vMovePos.x );
+	float fFinishAngle = NDetMath::ATan2( vFinishRotatePos.y - vMovePos.y, vFinishRotatePos.x - vMovePos.x );
 	float fDeltaAngle = fFinishAngle - fStartAngle;
-	float fSin = sinf( fDeltaAngle );
-	float fCos = cosf( fDeltaAngle );
+	float fSin = NDetMath::Sin( fDeltaAngle );
+	float fCos = NDetMath::Cos( fDeltaAngle );
 
 	for ( int i = 0; i < objects.size(); ++i )
 	{
@@ -459,6 +461,8 @@ void CWorldClient::InitPrivate()
 	//
 	AddObserver( "show_areas_down", &CWorldClient::MsgAreasDown );
 	AddObserver( "show_areas_up", &CWorldClient::MsgAreasUp );
+	AddObserver( "show_detection_areas_down", &CWorldClient::MsgDetectionAreasDown );
+	AddObserver( "show_detection_areas_up", &CWorldClient::MsgDetectionAreasUp );
 	AddObserver( "show_ranges_down", &CWorldClient::MsgRangesDown );
 	AddObserver( "show_ranges_up", &CWorldClient::MsgRangesUp );
 	AddObserver( "show_xray_down", MsgXRay, 1 );
@@ -660,6 +664,7 @@ void CWorldClient::Update()
 	mapCommandAck.Update();
 	mapCommandAckDir.Update();
 	pSelector->Segment();
+	UpdateDetectionAreas();
 
 	UpdateXRayUnits( nDeltaTime );
 }
@@ -798,6 +803,10 @@ void CWorldClient::AfterLoad( const NDb::SMapInfo *pMapInfo )
 void CWorldClient::OnGetFocus( bool bFocus )
 {
 	pMouseTranslator->OnGetFocus( bFocus );
+	if ( !bFocus )
+	{
+		HideDetectionAreas();
+	}
 	//	if ( bFocus )
 	//		RegisterObservers();
 	//	else
@@ -1110,8 +1119,8 @@ void CWorldClient::MsgSetSpecialAbility( const SGameMessage &msg )
 			}
 			else
 			{
-				USER_ACTION pfnAction = GetAction( static_cast<NDb::EUserAction>( msg.nParam1 ), SActionDesc::FORCED );
-				if ( pfnAction && ( this->*pfnAction )( VNULL2, 0, true ) )
+				USER_ACTION pfnForcedAction = GetAction( static_cast<NDb::EUserAction>( msg.nParam1 ), SActionDesc::FORCED );
+				if ( pfnForcedAction && ( this->*pfnForcedAction )( VNULL2, 0, true ) )
 				{
 					SetForcedAction( static_cast<NDb::EUserAction>( msg.nParam1 ) );
 				}
@@ -1540,17 +1549,17 @@ void CWorldClient::MsgEndSelection( const SGameMessage &msg )
 				std::list<CMapObj *> objects;
 				for ( std::list<int>::iterator it = ids.begin(); it != ids.end(); ++it )
 				{
-					CMapObj *pMO = GetMapObj( *it );
-					if ( pMO && pSelector->CanSelect( pMO ) && CSelector::IsSameType( pMOSel, pMO ) )
+					CMapObj *pMOOfIter = GetMapObj( *it );
+					if ( pMOOfIter && pSelector->CanSelect( pMOOfIter ) && CSelector::IsSameType( pMOSel, pMOOfIter ) )
 					{
-						objects.push_back( pMO );
+						objects.push_back( pMOOfIter );
 					}
 				}
 
 				for ( std::list<CMapObj *>::iterator it = objects.begin(); it != objects.end(); ++it )
 				{
-					CMOSelectable *pMOSel = checked_cast<CMOSelectable *>( *it );
-					pSelector->Select( pMOSel, true );
+					CMOSelectable *pMOSelOfIter = checked_cast<CMOSelectable *>( *it );
+					pSelector->Select( pMOSelOfIter, true );
 				}
 			}
 			pSelector->DoneSelection( false, false );
@@ -1852,7 +1861,7 @@ void CWorldClient::DoMouseMove( const CVec2 &vPos )
 		case EBS_STARTED:
 		case EBS_FIRST_POINT_SELECTED:
 		{
-			if ( abs( long( GameTimer()->GetAbsTime() - lastUpdate ) ) <= 100 ) //Ten times a second!
+			if ( std::abs( long( GameTimer()->GetAbsTime() - lastUpdate ) ) <= 100 ) //Ten times a second!
 			{
 				break;
 			}
@@ -2148,6 +2157,57 @@ void CWorldClient::MsgRangesUp( const SGameMessage &msg )
 	pSelector->SetShowAreas( ACTION_NOTIFY_RANGE_AREA, false );
 	Scene()->ClearMarkers( ESMT_SHOOT_AREA, -1 );
 	bRangesShown = false;
+}
+
+void CWorldClient::MsgDetectionAreasDown( const SGameMessage &msg )
+{
+	bDetectionAreasShown = true;
+	UpdateDetectionAreas();
+}
+
+void CWorldClient::MsgDetectionAreasUp( const SGameMessage &msg )
+{
+	HideDetectionAreas();
+}
+
+void CWorldClient::HideDetectionAreas()
+{
+	bDetectionAreasShown = false;
+	detectionAreas.areas.clear();
+	Scene()->ClearMarkers( ESMT_DETECTION_AREA, -1 );
+}
+
+void CWorldClient::UpdateDetectionAreas()
+{
+	if ( !bDetectionAreasShown )
+	{
+		return;
+	}
+	SShootAreas currentAreas;
+	pSelector->GetDetectionAreas( &currentAreas );
+	if ( currentAreas.areas.size() == detectionAreas.areas.size() &&
+	     std::equal( currentAreas.areas.begin(),
+	                 currentAreas.areas.end(),
+	                 detectionAreas.areas.begin(),
+	                 []( const SShootArea &a, const SShootArea &b ) { return !( a != b ); } ) )
+	{
+		return;
+	}
+
+	// Keep detection markers separate so Alt+R and Alt+E can be held or released independently.
+	Scene()->ClearMarkers( ESMT_DETECTION_AREA, -1 );
+	detectionAreas.areas.swap( currentAreas.areas );
+	for ( const SShootArea &area : detectionAreas.areas )
+	{
+		Scene()->AddShootArea( 0,
+		                       0.0f,
+		                       0.0f,
+		                       0.0f,
+		                       area.fMaxR,
+		                       CVec3( 0.0f, 1.0f, 1.0f ),
+		                       CVec2( area.vCenter3D.x, area.vCenter3D.y ),
+		                       ESMT_DETECTION_AREA );
+	}
 }
 
 void CWorldClient::MsgRangesDown( const SGameMessage &msg )
@@ -2495,7 +2555,11 @@ void CWorldClient::UpdateSpecialGroups( int nID, CMapObj *pMO )
 {
 	CDynamicCast<CMOSelectable> pSO = pMO;
 
-	if ( pSO && pSO->CanSelect() )
+	// Allied aircraft are still friendly after donation, but only their current owner gets the MP shortcut.
+	const bool bOwnedAircraft = !pSO || !IsAviation( pSO ) ||
+	                            pScenarioTracker->GetGameType() == IAIScenarioTracker::EGT_SINGLE ||
+	                            pSO->GetPlayer() == pScenarioTracker->GetLocalPlayer();
+	if ( pSO && pSO->CanSelect() && bOwnedAircraft )
 	{
 		if ( IsFighter( pSO ) )
 		{
@@ -2583,7 +2647,10 @@ void CWorldClient::UpdateSpecialGroups( int nID, CMapObj *pMO )
 
 void CWorldClient::ToggleLockProfiles( const SGameMessage &msg )
 {
-	NAIVisInfo::ToggleLockProfiles();
+	if ( !Scene()->IsLiveMultiplayer() )
+	{
+		NAIVisInfo::ToggleLockProfiles();
+	}
 }
 
 void CWorldClient::PlayAllAnimations( const SGameMessage &msg )
@@ -2613,6 +2680,20 @@ void CWorldClient::OnUpdateNotifyFeedback( const struct SAIFeedbackUpdate *pUpda
 
 	switch ( pUpdate->info.feedBackType )
 	{
+		case EFB_KEEP_OBJECTIVE_NOTIFIED:
+		{
+			pNotifications->KeepObjectiveNotified( pUpdate->info.nParam >> 8, ( pUpdate->info.nParam & 0xff ) != 0 );
+			break;
+		}
+		case EFB_UPDATE_OBJECTIVE_NOTIFICATION:
+		{
+			const auto *pPostfix = dynamic_cast<const SFeedBackObjectiveNotification *>( pUpdate->info.pParam.GetPtr() );
+			if ( pPostfix )
+			{
+				pNotifications->UpdateObjectiveNotification( pUpdate->info.nParam, pPostfix->szPostfix );
+			}
+			break;
+		}
 		case EFB_OBJECTIVE_CHANGED:
 		{
 			int nObjective = pUpdate->info.nParam >> 8;
@@ -2679,9 +2760,10 @@ void CWorldClient::OnUpdateNotifyFeedback( const struct SAIFeedbackUpdate *pUpda
 					unitIcon.fLastTime = NEW_ABILITY_ICON_SHOW_TIME;
 					unitIcons[nID] = unitIcon;
 
-					if ( pLeader )
+					// Multiplayer receives each unit's own rank in its RPG update, including donated units.
+					if ( pLeader && pST->GetGameType() == IScenarioTracker::EGT_SINGLE )
 					{
-						pMOUnit->SetUnitLevel( pLeader->info.nRank, pST->GetGameType() != IScenarioTracker::EGT_SINGLE );
+						pMOUnit->SetUnitLevel( pLeader->info.nRank, false );
 						DoUpdateObjectStats( pMOUnit );
 					}
 
@@ -2795,7 +2877,12 @@ void CWorldClient::OnUpdateNotifyFeedback( const struct SAIFeedbackUpdate *pUpda
 
 		case EFB_UNITS_GIVEN:
 		{
-			OnNotifyEvent( pUpdate, NDb::NEVT_UNITS_GIVEN, (ENotifyParams)( ENP_UNITS | ENP_CAMERA_POS ) );
+			const SFeedBackUnitsArray *pUnits = dynamic_cast<SFeedBackUnitsArray *>( pUpdate->info.pParam.GetPtr() );
+			// Transfer feedback carries its recipient in nParam; script-given units retain the default -1.
+			if ( pUnits && ( pUnits->nParam == -1 || pUnits->nParam == Singleton<IScenarioTracker>()->GetLocalPlayer() ) )
+			{
+				OnNotifyEvent( pUpdate, NDb::NEVT_UNITS_GIVEN, (ENotifyParams)( ENP_UNITS | ENP_CAMERA_POS ) );
+			}
 			break;
 		}
 
@@ -2834,7 +2921,7 @@ int CWorldClient::GetHPBarColorIndex( const CMapObj *pMO, const int nPlayer )
 	}
 	const IScenarioTracker::SPlayerColor &color = pST->GetPlayerColor( nPlayer );
 	int nColour = color.nColorIndex;
-	if ( pST->GetGameType() == IScenarioTracker::EGT_MULTI_FLAG_CONTROL && pMO->IsKeyObject() )
+	if ( pST->IsMultiplayer() && pMO->IsKeyObject() )
 	{
 		const int nTeam = pST->GetPlayerSide( nPlayer );
 		nColour = 3;
@@ -2905,6 +2992,9 @@ void CWorldClient::OnUpdateNewUnit( const SAINewUnitUpdate *pUpdate, CMapObj *pM
 void CWorldClient::OnUpdateDiplomacy( CMapObj *pMO, const int nNewPlayer )
 {
 	pMO->SetColorIndex( GetHPBarColorIndex( pMO, nNewPlayer ), true );
+	// Ownership changes invalidate cached command groups even if a shortcut reselects identical IDs.
+	pCommandsSender->ResetGroup();
+	UpdateSpecialGroups( pMO->GetID(), pMO );
 }
 
 void CWorldClient::OnUpdateKeyObjectProgress( CMapObj *pMO, float fProgress, int nPlayer )
@@ -2999,6 +3089,11 @@ int CWorldClient::operator&( IBinSaver &saver )
 	// Append new groups so the established IDs of existing save fields stay unchanged.
 	saver.Add( 36, &sgStratBombers );
 	saver.Add( 37, &sgHelicopters );
+	if ( saver.IsReading() )
+	{
+		bDetectionAreasShown = false;
+		detectionAreas.areas.clear();
+	}
 
 	return 0;
 }
@@ -3042,7 +3137,7 @@ void CWorldClient::SMapCommandAck::Place( const CVec3 &_vPos, const CVec3 &vStar
 	Place( _vPos );
 	if ( bPlaced )
 	{
-		float fAngle = atan2f( vPos.y - vStartPos.y, vPos.x - vStartPos.x );
+		float fAngle = NDetMath::ATan2( vPos.y - vStartPos.y, vPos.x - vStartPos.x );
 		CQuat q;
 		q.FromAngleAxis( fAngle, CVec3( 0.0f, 0.0f, 1.0f ) );
 		Scene()->MoveObject( nUniqueID, vPos, q );
@@ -3304,6 +3399,43 @@ void CWorldClient::OnSelectSpecialGroup( int nIndex )
 	if ( bRangesShown )
 	{
 		pSelector->SetShowAreas( ACTION_NOTIFY_RANGE_AREA, true );
+	}
+}
+
+bool CWorldClient::HasTransferSelection() const
+{
+	std::vector<CMOSelectable *> selection;
+	pSelector->GetSelection( &selection );
+	const int nPlayer = Singleton<IScenarioTracker>()->GetLocalPlayer();
+	for ( const CMOSelectable *pUnit : selection )
+	{
+		if ( pUnit->GetPlayer() == nPlayer && pUnit->IsAlive() &&
+		     ( dynamic_cast<const IMOUnit *>( pUnit ) || dynamic_cast<const IMOSquad *>( pUnit ) ) )
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void CWorldClient::TransferSelectedUnits( int nTargetPlayer )
+{
+	std::vector<CMOSelectable *> selection;
+	pSelector->GetSelection( &selection );
+	std::vector<int> unitIDs;
+	const int nPlayer = Singleton<IScenarioTracker>()->GetLocalPlayer();
+	for ( const CMOSelectable *pUnit : selection )
+	{
+		if ( pUnit->GetPlayer() == nPlayer && pUnit->IsAlive() &&
+		     ( dynamic_cast<const IMOUnit *>( pUnit ) || dynamic_cast<const IMOSquad *>( pUnit ) ) )
+		{
+			// Keep squad IDs intact; the synchronized command resolves formations and attached cargo.
+			unitIDs.push_back( pUnit->GetID() );
+		}
+	}
+	if ( !unitIDs.empty() )
+	{
+		pCommandsSender->CommandTransferUnits( unitIDs, nTargetPlayer );
 	}
 }
 
@@ -3633,6 +3765,11 @@ static void CommandDumpMaxes( const std::string &szID, const std::vector<std::ws
 
 static void CommandPassMarker( const std::string &szID, const std::vector<std::wstring> &paramsSet )
 {
+	IScene *pScene = Scene();
+	if ( !pScene || pScene->IsLiveMultiplayer() )
+	{
+		return;
+	}
 	if ( paramsSet.size() < 2 || paramsSet.size() > 4 )
 	{
 		csSystem << "usage: " << szID << "marker_color ai_class [free_class] [radius]" << endl;
@@ -3746,7 +3883,7 @@ static void CommandPassMarker( const std::string &szID, const std::vector<std::w
 		}
 	}
 
-	Scene()->GetTerraManager()->GetAIObserver()->SetPassMarkers(
+	pScene->GetTerraManager()->GetAIObserver()->SetPassMarkers(
 			(int)color, (int)aiClass, (int)freeClass, nBoundTileRadius );
 }
 

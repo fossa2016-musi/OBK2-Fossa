@@ -1,7 +1,7 @@
 #include "stdafx.h"
 
 #include "3Dmotor/GltfAnimation.h"
-#include "AnimationMnemonics.h"
+#include "ED_Common/AnimationMnemonics.h"
 #include "ED_Common/GltfExporter.h"
 #include "ED_Common/TempAttributesTool.h"
 #include "ExporterMethods.h"
@@ -13,6 +13,7 @@
 #include "MapEditorLib/Tools_HashSet.h"
 #include "Misc/StrProc.h"
 #include "SkeletonExporter.h"
+#include "Stats_B2_M1/AnimationType.h"
 #include "System/FileUtils.h"
 #include "System/VFSOperations.h"
 
@@ -142,7 +143,7 @@ bool CSkeletonExporter::ImportInfoToDBBeforeRefs( const std::string &szObjName,
 		      itAttribute != attributesList.end();
 		      ++itAttribute )
 		{
-			bool bResult = true;
+			bool bBoneResult = true;
 			//
 			std::string szAnimationName;
 			//
@@ -160,8 +161,8 @@ bool CSkeletonExporter::ImportInfoToDBBeforeRefs( const std::string &szObjName,
 				NStr::ToUpper( &szBoneName );
 				unsigned nNumber = INVALID_NODE_ID;
 				NDb::EAnimationType animationType = typeMayaAnimationMnemonics.Get( szBoneName, 0, &nNumber );
-				bResult = ( animationType != NDb::ANIMATION_UNKNOWN );
-				if ( bResult )
+				bBoneResult = ( animationType != NDb::ANIMATION_UNKNOWN );
+				if ( bBoneResult )
 				{
 					szAnimationType = typeAnimationMnemonics.GetMnemonic( animationType );
 					std::string szMnemonic = typeMayaAnimationMnemonics.GetMnemonic( animationType );
@@ -174,14 +175,14 @@ bool CSkeletonExporter::ImportInfoToDBBeforeRefs( const std::string &szObjName,
 					{
 						szAnimationName = szMnemonic;
 					}
-					bResult = bResult && itAttribute->GetAttribute( "starttime", &nFirstFrame );
-					bResult = bResult && itAttribute->GetAttribute( "endtime", &nLastFrame );
+					bBoneResult = bBoneResult && itAttribute->GetAttribute( "starttime", &nFirstFrame );
+					bBoneResult = bBoneResult && itAttribute->GetAttribute( "endtime", &nLastFrame );
 					if ( itAttribute->GetAttribute( "speed", &fSpeed ) == false )
 					{
 						fSpeed = 1.0f;
 					}
 					//
-					if ( bResult )
+					if ( bBoneResult )
 					{
 						int nAABBIndex = INVALID_NODE_ID;
 						itAttribute->GetAttribute( "aabbindex", &nAABBIndex );
@@ -202,7 +203,7 @@ bool CSkeletonExporter::ImportInfoToDBBeforeRefs( const std::string &szObjName,
 				}
 			}
 			szAnimationName = szAnimationNamePrefix + szAnimationName + "_animb2.xdb";
-			if ( bResult )
+			if ( bBoneResult )
 			{
 				if ( animations.find( szAnimationName ) == animations.end() &&
 				     pFolderCallback->IsUniqueName( szAnimationTypeName, szAnimationName ) )
@@ -224,25 +225,25 @@ bool CSkeletonExporter::ImportInfoToDBBeforeRefs( const std::string &szObjName,
 						animations.erase( posAnimationName );
 					}
 					// Запишем свойства инимации
-					bResult = bResult && pAnimationManipulator->SetValue( "SrcName", szSrcName );
-					bResult = bResult && pAnimationManipulator->SetValue( "RootJoint", szRootJoint );
-					bResult = bResult && pAnimationManipulator->SetValue( "Type", szAnimationType );
-					bResult = bResult && pAnimationManipulator->SetValue( "FirstFrame", nFirstFrame );
-					bResult = bResult && pAnimationManipulator->SetValue( "LastFrame", nLastFrame );
-					bResult = bResult && pAnimationManipulator->SetValue( "AABBAName", szAABBAName );
-					bResult = bResult && pAnimationManipulator->SetValue( "AABBDName", szAABBDName );
-					bResult = bResult && pAnimationManipulator->SetValue( "WeaponsToUseWith",
-					                                                      CVariant( &dwWeaponBits, sizeof( dwWeaponBits ) ) );
-					bResult = bResult && pAnimationManipulator->SetValue( "Looped", bLooped );
-					bResult = bResult && pAnimationManipulator->SetValue( "ActionFrame", nActionFrame );
-					bResult = bResult && pAnimationManipulator->SetValue( "MoveSpeed", fSpeed );
+					bBoneResult = bBoneResult && pAnimationManipulator->SetValue( "SrcName", szSrcName );
+					bBoneResult = bBoneResult && pAnimationManipulator->SetValue( "RootJoint", szRootJoint );
+					bBoneResult = bBoneResult && pAnimationManipulator->SetValue( "Type", szAnimationType );
+					bBoneResult = bBoneResult && pAnimationManipulator->SetValue( "FirstFrame", nFirstFrame );
+					bBoneResult = bBoneResult && pAnimationManipulator->SetValue( "LastFrame", nLastFrame );
+					bBoneResult = bBoneResult && pAnimationManipulator->SetValue( "AABBAName", szAABBAName );
+					bBoneResult = bBoneResult && pAnimationManipulator->SetValue( "AABBDName", szAABBDName );
+					bBoneResult = bBoneResult && pAnimationManipulator->SetValue(
+																					 "WeaponsToUseWith", CVariant( &dwWeaponBits, sizeof( dwWeaponBits ) ) );
+					bBoneResult = bBoneResult && pAnimationManipulator->SetValue( "Looped", bLooped );
+					bBoneResult = bBoneResult && pAnimationManipulator->SetValue( "ActionFrame", nActionFrame );
+					bBoneResult = bBoneResult && pAnimationManipulator->SetValue( "MoveSpeed", fSpeed );
 					// Добавим анимацию в скелет
-					bResult = bResult && pManipulator->InsertNode( "Animations" );
-					bResult =
-							bResult && pManipulator->SetValue( fmt::format( "Animations.[{}]", nAnimationRefCount ), szTypeAndName );
+					bBoneResult = bBoneResult && pManipulator->InsertNode( "Animations" );
+					bBoneResult = bBoneResult &&
+					              pManipulator->SetValue( fmt::format( "Animations.[{}]", nAnimationRefCount ), szTypeAndName );
 				}
 			}
-			if ( bResult )
+			if ( bBoneResult )
 			{
 				++nAnimationRefCount;
 			}
@@ -311,11 +312,12 @@ struct SGltfAnimationMarker
 	float speed = 1.0f;
 };
 
-bool GetFrame( const SGrannyBoneAttributes &attributes, const char *key, int *frame )
+bool GetFrame( const SGrannyBoneAttributes &attributes, const char *key, int *frame, bool allowFractional = false )
 {
 	float value;
 	if ( !attributes.GetAttribute( key, &value ) || !std::isfinite( value ) || value < 0 ||
-	     static_cast<double>( value ) > ( std::numeric_limits<int>::max )() || std::floor( value ) != value )
+	     static_cast<double>( value ) > ( std::numeric_limits<int>::max )() ||
+	     ( !allowFractional && std::floor( value ) != value ) )
 	{
 		return false;
 	}
@@ -389,11 +391,12 @@ bool ImportGltfMarkers( IManipulator *resource, const NGltf::TGltfFilePtr &file,
 			return false;
 		}
 		SGltfAnimationMarker marker;
-		if ( !GetFrame( entry, "starttime", &marker.first ) || !GetFrame( entry, "endtime", &marker.last ) )
+		// Float custom properties truncate to integer frame indices before range validation.
+		if ( !GetFrame( entry, "starttime", &marker.first, true ) || !GetFrame( entry, "endtime", &marker.last, true ) )
 		{
 			NLog::Log(
 					LT_ERROR,
-					"GLTF animation marker '%s' needs integer StartTime and EndTime custom properties. Include custom properties when exporting the GLB/GLTF.\n",
+					"GLTF animation marker '%s' needs numeric StartTime and EndTime custom properties. Include custom properties when exporting the GLB/GLTF.\n",
 					entry.szRealName.c_str() );
 			return false;
 		}

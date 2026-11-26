@@ -4,6 +4,7 @@
 #include "ExplosionsManager.h"
 #include "Misc/HPTimer.h"
 #include "NoiseManager.h"
+#include "RiverHeight.h"
 #include "Stats_B2_M1/Vis2AI.h"
 #include "SurfController.h"
 #include "TerraGen.h"
@@ -15,7 +16,6 @@
 #include <cstdint>
 
 #define DEF_CRAG_HOLE_WIDTH 0.05f
-#define DEF_RIVER_DEPTH 4.0f
 
 #define DEF_TERRA_HEIGHT 4.0f
 #define DEF_TERRA_HEIGHT_AI Vis2AI( DEF_TERRA_HEIGHT )
@@ -183,7 +183,6 @@ class CTerraGen : public CObjectBase
 	float GetMaxCragHeight2( const CVec2 &v, const int nExcludeID1, const int nExcludeID2 ) const;
 	bool GetMaxCragHeightEx( const CVec2 &v, float *pHeight ) const;
 	//
-	float GetMaxRiverHeight( const CVec2 &v ) const;
 	//
 	float GetTrackMidHeight(
 			const float x, const float y, const float fMidX, const float fMidY, const int nTileX, const int nTileY );
@@ -205,8 +204,23 @@ class CTerraGen : public CObjectBase
 	               const int nTileX2,
 	               const int nTileY2,
 	               const bool bLeftHeighten = true );
-	void
-	MakeHoleOnTile( const std::vector<CVec3dEx> &samples, const int nTileX, const int nTileY, const bool bLeftHeighten );
+
+	// Scratch space for MakeHoleOnTile, owned by MakeHole and reused from one tile to the
+	// next. A map load makes some 200 thousand calls, each needing a handful of elements
+	// (at most 8, 25 and 30 on Mission Impossible), and building fresh 512 element vectors
+	// for every call was most of their time.
+	struct SHoleBuffers
+	{
+		std::vector<CVec3dEx> newVerts;
+		std::vector<CVec3dEx> tileVertices;
+		std::vector<STriangle> tileTriangles;
+	};
+
+	void MakeHoleOnTile( const std::vector<CVec3dEx> &samples,
+	                     const int nTileX,
+	                     const int nTileY,
+	                     const bool bLeftHeighten,
+	                     SHoleBuffers *pBuffers );
 	//
 	void UpdateRiverHeights( STerrainInfo::SRiver *pRiver, SRiverGFXInfo *pGfxInfo, const NDb::SVSOInstance *pInstance );
 	//

@@ -17,6 +17,7 @@ set(SOURCES
     DefaultController.cpp
     DefaultExporter.cpp
     DefaultInputState.cpp
+    DefaultsOptions.cpp
     DefaultView.cpp
     DialogState.cpp
     EditorBase.cpp
@@ -25,6 +26,7 @@ set(SOURCES
     ExporterFactory.cpp
     FocusMemoryWx.cpp
     FolderController.cpp
+    IconRenderingOptions.cpp
     InteractiveMaya.cpp
     InteractiveProcess.cpp
     Logger.cpp
@@ -40,6 +42,8 @@ set(SOURCES
     PCIEMnemonics.cpp
     Progress.cpp
     Resources.cpp
+    ResourceSvg.cpp
+    SourceFilePath.cpp
     stdafx.cpp
     StoreInputState.cpp
     StringManager.cpp

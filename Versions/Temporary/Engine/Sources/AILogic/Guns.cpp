@@ -51,36 +51,6 @@ extern CUnitCreation theUnitCreation;
 extern CGlobalWarFog theWarFog;
 extern NAI::CTimeCounter timeCounter;
 
-namespace
-{
-class CScopedStatsModifier
-{
-	// Defaults cover construction before Init/load; explicit constructor values still take precedence.
-	CAIUnit *pUnit = {};
-	const NDb::SUnitStatsModifier *pModifier = {};
-
-public:
-	CScopedStatsModifier( CAIUnit *_pUnit, const NDb::SUnitStatsModifier *_pModifier )
-		: pUnit( _pUnit )
-		, pModifier( _pModifier )
-	{
-		// AA modifier affects only values read while the shot objects are being created.
-		if ( pUnit && pModifier )
-		{
-			pUnit->ApplyStatsModifier( pModifier, true );
-		}
-	}
-
-	~CScopedStatsModifier()
-	{
-		if ( pUnit && pModifier )
-		{
-			pUnit->ApplyStatsModifier( pModifier, false );
-		}
-	}
-};
-} // namespace
-
 float GetDispByRadius( const float fDispRadius, const float fRangeMax, const float fDist )
 {
 	return fDispRadius / fRangeMax * fDist;
@@ -340,8 +310,23 @@ bool CBasicGun::TooCloseToFire( const CVec3 &vPoint ) const
 	}
 }
 
+void CBasicGun::NotifyInterruptedBurst()
+{
+	if ( IsBurstInProgress() )
+	{
+		// A completed burst already publishes its final shot. An interrupted burst must
+		// also refresh the HUD, restoring any cooldown remaining since the last shot.
+		if ( CBuilding *pBuilding = GetMountBuilding() )
+		{
+			updater.AddUpdate( 0, ACTION_NOTIFY_RPG_CHANGED, pBuilding, -1 );
+		}
+		updater.AddUpdate( 0, ACTION_NOTIFY_RPG_CHANGED, GetOwner(), -1 );
+	}
+}
+
 void CBasicGun::ToRestStateWOParallel()
 {
+	NotifyInterruptedBurst();
 	shootState = EST_REST;
 	lastCheck = curTime;
 	pCommonGunInfo->bFiring = false;
@@ -364,6 +349,7 @@ void CBasicGun::ToRestStateWOParallel()
 
 void CBasicGun::ToRestState()
 {
+	NotifyInterruptedBurst();
 	shootState = EST_REST;
 	lastCheck = curTime;
 	pCommonGunInfo->bFiring = false;
@@ -566,6 +552,7 @@ void CBasicGun::Shooting()
 
 	if ( pEnemy && ( !IsValidObj( pEnemy ) || !pEnemy->IsAlive() ) )
 	{
+		NotifyInterruptedBurst();
 		shootState = EST_REST;
 		lastCheck = curTime;
 		pCommonGunInfo->bFiring = false;
@@ -590,7 +577,7 @@ void CBasicGun::Shooting()
 			bShowBombEffect = false;
 		}
 		// check if actual shooting can be done ( some buildings, movement during aim can change conditions)
-		if ( fabs( z ) < SConsts::TILE_SIZE && eType != IGunsFactory::ROCKET_GUN )
+		if ( std::fabs( z ) < SConsts::TILE_SIZE && eType != IGunsFactory::ROCKET_GUN )
 		{
 			const float fZ = GetHeights()->GetVisZ( target.x, target.y );
 			if ( GetShell().IsSAMTrajectory() || CanShotBecauseOfObstacles( target, fZ ) )
@@ -634,6 +621,7 @@ void CBasicGun::Shooting()
 		--nShotsLast;
 
 		pCommonGunInfo->lastShoot += GetFireRate();
+		pCommonGunInfo->nLastShellType = nShellType;
 
 		// Subtract appropriate number of shells
 		pCommonGunInfo->nAmmo -= (std::min)( pCommonGunInfo->nAmmo, GetOwner()->GetMultiShot() );
@@ -706,7 +694,7 @@ const CVec2 CBasicGun::GetShootingPoint() const
 			float fTimeOfHit = 0.0f;
 
 			// Check if speeds are different enough (to avoid large numbers)
-			if ( fabs( f2A ) < 0.1f )
+			if ( std::fabs( f2A ) < 0.1f )
 			{
 				fTimeOfHit = -fC / fB;
 			}
@@ -719,7 +707,7 @@ const CVec2 CBasicGun::GetShootingPoint() const
 					return vEnemyPos; // If cannot hit, shoot directly
 				}
 
-				fDisc = sqrt( fDisc );
+				fDisc = std::sqrt( fDisc );
 
 				const float fT1 = ( -fB + fDisc ) / f2A;
 				const float fT2 = ( -fB - fDisc ) / f2A;
@@ -794,6 +782,16 @@ void CBasicGun::SetOwner( CAIUnit *_pOwner )
 
 void CBasicGun::Segment()
 {
+	// The operator can survive while evacuating a destroyed building. Cancel even
+	// an already queued burst, including one restored from a save, before firing.
+	CBuilding *pBuilding = GetMountBuilding();
+	if ( pBuilding && !IsValidObj( pBuilding ) )
+	{
+		SetAlive( false );
+		ToRestState();
+		return;
+	}
+
 	SetAlive( GetOwner()->IsAlive() );
 	NI_ASSERT( !pOwner || nOwnerParty == pOwner->GetParty(), "Wrong owner party" );
 
@@ -1295,7 +1293,7 @@ bool CBasicGun::CanShootToUnit( CAIUnit *pEnemy )
 		return false;
 	}
 
-	if ( !pOwner->CanMove() || pOwner->NeedDeinstall() || pOwner->IsLocked( this ) )
+	if ( pOwner->IsInTankPit() || !pOwner->CanMove() || pOwner->NeedDeinstall() || pOwner->IsLocked( this ) )
 	{
 		return CanShootToUnitWOMove( pEnemy );
 	}
@@ -1485,8 +1483,9 @@ bool CBasicGun::CanShootToPointWOMove(
 		return false;
 	}
 
-	// нельзя вращать базу
-	if ( !pOwner->CanRotate() && !pOwner->CanMove() || pOwner->NeedDeinstall() || pOwner->IsLocked( this ) )
+	// Entrenchment permits turret traverse, but never hull assistance to reach a firing angle.
+	if ( pOwner->IsInTankPit() || !pOwner->CanRotate() && !pOwner->CanMove() || pOwner->NeedDeinstall() ||
+	     pOwner->IsLocked( this ) )
 	{
 		if ( !IsOnTurret() || IsOnTurret() && GetTurret()->IsLocked( this ) ) // нельзя вращать turret, или gun на базе
 		{
@@ -1730,7 +1729,9 @@ IBallisticTraj *CBasicGun::CreateTraj( const CVec3 &vTarget ) const
 
 void CBasicGun::Fire( const CVec2 &target, const float z, const bool bShowBombEffect )
 {
-	CScopedStatsModifier antiAviationModifier( pOwner, GetAntiAviationModifier() );
+	// The AA bonus intentionally affects only values read while creating this shot.
+	CScopedUnitStatsModifier antiAviationModifier(
+			pOwner, NStatsModifierSource::AntiAviation, GetAntiAviationModifier() );
 
 #ifndef _FINALRELEASE
 	if ( NGlobal::GetVar( "gunfire_markers", 0 ) )
@@ -1839,7 +1840,7 @@ void CBasicGun::Fire( const CVec2 &target, const float z, const bool bShowBombEf
 				float fAcceleration = 0;
 				CVec2 vRandAcc = VNULL2;
 
-				for ( int i = 0; i < 3; ++i )
+				for ( int nIter = 0; nIter < 3; ++nIter )
 				{
 					fTimeToFly = CBombBallisticTraj::GetTimeOfFly( vOwnerCenter3D.z - vTrajFinish.z, vSpeed3.z );
 					fDispRadius = GetDispersion() * ( pOwner->GetZ() - vTrajFinish.z ) / GetFireRangeMax();
@@ -2211,7 +2212,8 @@ bool CTurretGun::TurnByBestWay( const uint16_t wDirToEnemy )
 bool CTurretGun::TurnGunToEnemy( const CVec2 &vEnemyCenter, const float zDiff )
 {
 	// пушка
-	if ( pOwner->NeedDeinstall() || pOwner->IsLocked( this ) || !pOwner->CanRotate() || pOwner->CanShootInMovement() )
+	if ( pOwner->IsInTankPit() || pOwner->NeedDeinstall() || pOwner->IsLocked( this ) || !pOwner->CanRotate() ||
+	     pOwner->CanShootInMovement() )
 	{
 		StopTracing();
 
@@ -2483,7 +2485,8 @@ bool CBaseGun::AnalyzeTurning()
 	{
 		return true;
 	}
-	else if ( pOwner->IsLocked( this ) || pOwner->GetStats()->IsAviation() || !pOwner->CanRotate() )
+	else if ( pOwner->IsInTankPit() || pOwner->IsLocked( this ) || pOwner->GetStats()->IsAviation() ||
+	          !pOwner->CanRotate() )
 	{
 		StopFire();
 	}

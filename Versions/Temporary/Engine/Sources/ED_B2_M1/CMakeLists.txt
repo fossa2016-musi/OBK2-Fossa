@@ -9,7 +9,6 @@ set(SOURCES
     aiObject.cpp
     AnimationBuilder.cpp
     AnimationExporter.cpp
-    AnimationMnemonics.cpp
     BridgeInfoData.cpp
     BridgeRPGStatsExporter.cpp
     BridgeState.cpp
@@ -52,6 +51,7 @@ set(SOURCES
     EditorUpdatableWorld.cpp
     ED_B2_M1Dll.cpp
     ResourceBinary.cpp
+    ResourceIcons.cpp
     ResourceMenus.cpp
     ResourceStrings.cpp
     EffectEditor.cpp
@@ -80,6 +80,8 @@ set(SOURCES
     HeightViewV3Wx.cpp
     HPObjectRPGStatsExporter.cpp
     IconsCreation.cpp
+    StatsIconRenderer.cpp
+    StatsIconPak.cpp
     InfantryRPGStatsBuilder.cpp
     LakeState.cpp
     LightExporter.cpp

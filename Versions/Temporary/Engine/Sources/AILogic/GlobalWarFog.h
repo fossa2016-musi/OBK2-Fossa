@@ -1,9 +1,17 @@
 #pragma once
 
 #include "Misc/BitData.h"
+#include "Misc/Geom.h"
 #include "UpdateUnitContainer.h"
+#include "WarFogVisibilityHierarchy.h"
 
+#include "AILogic_export.h"
+
+#include <algorithm>
 #include <cstdint>
+#include <vector>
+
+class CCommonUnit;
 
 namespace NDb
 {
@@ -35,7 +43,7 @@ struct SSector
 	{
 	}
 
-	bool operator!=( const SSector &sector )
+	bool operator!=( const SSector &sector ) const
 	{
 		return ( wStartAngle != sector.wStartAngle || wEndAngle != sector.wEndAngle );
 	}
@@ -87,6 +95,25 @@ struct SSpiralPoint
 	}
 };
 
+// A unit contributes each visible tile once, even where several sight sectors overlap.
+struct SWarFogSight
+{
+	SSector sector;
+	int nRadius = 0;
+
+	int operator&( IBinSaver &saver )
+	{
+		saver.Add( 2, &sector );
+		saver.Add( 3, &nRadius );
+		return 0;
+	}
+
+	bool operator==( const SWarFogSight &other ) const
+	{
+		return nRadius == other.nRadius && !( sector != other.sector );
+	}
+};
+
 struct SWarFogUnitInfo
 {
 	ZDATA
@@ -94,6 +121,8 @@ struct SWarFogUnitInfo
 	SSector sector;
 	int nRadius = {};
 	bool bPlane = {};
+	std::vector<SWarFogSight> specialSights;
+	float fSpyDiscoveryRange = -1.0f; // meters; nonpositive values use the global detection limit
 
 	ZEND int operator&( IBinSaver &f )
 	{
@@ -101,6 +130,15 @@ struct SWarFogUnitInfo
 		f.Add( 3, &sector );
 		f.Add( 4, &nRadius );
 		f.Add( 5, &bPlane );
+		f.Add( 6, &specialSights );
+		if ( f.IsReading() && !f.HasChunk( 7 ) )
+		{
+			fSpyDiscoveryRange = -1.0f;
+		}
+		else
+		{
+			f.Add( 7, &fSpyDiscoveryRange );
+		}
 		return 0;
 	}
 
@@ -111,9 +149,35 @@ struct SWarFogUnitInfo
 		, bPlane( false )
 	{
 	}
+
+	int GetMaxSightRadius() const
+	{
+		int nMax = nRadius;
+		for ( const SWarFogSight &sight : specialSights )
+		{
+			nMax = (std::max)( nMax, sight.nRadius );
+		}
+		return nMax;
+	}
+
+	bool IsInSight( const SSpiralPoint &point ) const
+	{
+		if ( nRadius > 0 && point.nRadius <= nRadius && ( bPlane || point.sector.IsIntersec( sector ) ) )
+		{
+			return true;
+		}
+		for ( const SWarFogSight &sight : specialSights )
+		{
+			if ( sight.nRadius > 0 && point.nRadius <= sight.nRadius && point.sector.IsIntersec( sight.sector ) )
+			{
+				return true;
+			}
+		}
+		return false;
+	}
 };
 
-class CGlobalWarFog : public CAIObjectBase
+class AILOGIC_EXPORT CGlobalWarFog : public CAIObjectBase
 {
 
 	// internal stuctures
@@ -126,6 +190,7 @@ class CGlobalWarFog : public CAIObjectBase
 				{}; // warfog works only with two parties, so if updateFlag is UPD_CHANGE_PARTY new party is 1 - nParty ;-)
 		CArray1Bit visValues;
 		EUpdateWarFogUnitInfoFlag updateFlag = {};
+		int nOldCloseRadius = -1; // radius of the close-visibility counters currently in the fog
 
 		ZEND int operator&( IBinSaver &f )
 		{
@@ -135,6 +200,15 @@ class CGlobalWarFog : public CAIObjectBase
 			f.Add( 4, &nParty );
 			f.Add( 5, &visValues );
 			f.Add( 6, &updateFlag );
+			if ( f.IsReading() && !f.HasChunk( 7 ) )
+			{
+				// Old saves used the global limit for every observer.
+				nOldCloseRadius = -1;
+			}
+			else
+			{
+				f.Add( 7, &nOldCloseRadius );
+			}
 			return 0;
 		}
 
@@ -152,7 +226,7 @@ class CGlobalWarFog : public CAIObjectBase
 		void Update()
 		{
 			vOldPos = vPos;
-			nOldRadius = nRadius;
+			nOldRadius = GetMaxSightRadius();
 			updateFlag = UPD_UPDATED;
 		}
 	};
@@ -199,6 +273,9 @@ class CGlobalWarFog : public CAIObjectBase
 	std::vector<SSpiralPoint> spiral; // S(круга) * sizeof( SSpiralPoint ) = S(круга) * 18
 	CArray2D<int> spiralCoords;       // MaxRadius * MaxRadius
 	std::vector<int> lengths;         // MaxRadius * sizeof( int )
+	// Derived from saved tile visibility on Init/load; queries never mutate these summaries.
+	std::vector<CWarFogVisibilityHierarchy> visibilityHierarchies;
+	CWarFogVisibilityHierarchy scriptVisibilityHierarchy;
 	ZDATA
 	int nSizeX = {};
 	int nSizeY = {};
@@ -236,6 +313,8 @@ private:
 	void OnSerialize( IBinSaver &saver );
 	void ReInit();
 	void ReInitDefaults();
+	void RebuildVisibilityHierarchies();
+	bool AreScriptAreasVisible( int nParty ) const;
 
 	const bool IsTileValid( const int x, const int y ) const
 	{
@@ -346,6 +425,8 @@ public:
 	void DeleteUnit( const int nID );
 	void UpdateUnit( const int nID, const SWarFogUnitInfo &unitInfo );
 	void ChangeParty( const int nID, const SWarFogUnitInfo &updateInfo, const int nNewParty );
+	// Read-only distance limit in AI coordinates; terrain and sight sectors still restrict detection.
+	float GetDetectionRadius( const int nID ) const;
 
 	void SynchronizeHeights( const SVector &vUpLeftTile, const SVector &vBottomRightTile );
 
@@ -369,6 +450,14 @@ public:
 	bool IsTileVisible( const SVector &tile, const int nParty ) const;
 	bool IsUnitVisible( const SVector &tile, const int nParty, bool bCamouflated ) const;
 
+	// Straight-line XY distance to visible terrain / fDistanceLimit, capped at 1; camouflage is ignored.
+	// Position and limit use AI coordinates (32 per gameplay meter). Parties are 0/1, not player slots.
+	// Measures to cell edges, including script-revealed AI tiles. No visible terrain within the limit returns 1.
+	// Invalid party, nonpositive/nonfinite limit or nonfinite position returns 1. Reads the current fog snapshot.
+	float GetNormalizedDistanceToVisibleTerrain( const CVec2 &vPosition, int nParty, float fDistanceLimit ) const;
+	// Also returns 0 for a unit already visible to nParty, even when its terrain is hidden.
+	float GetNormalizedDistanceToVisibleTerrain( const CCommonUnit &unit, int nParty, float fDistanceLimit ) const;
+
 	void ToggleOpenForScriptAreaTiles( const NDb::SScriptArea &scriptArea, bool bOpen );
 
 	void AddStaticObjectTile( const SVector &vTile, const int nObjectID, const float fHeight );
@@ -385,3 +474,5 @@ public:
 	friend class CWarFogVisibility;
 	friend class CWarFogTracer;
 };
+
+extern AILOGIC_EXPORT CGlobalWarFog theWarFog;

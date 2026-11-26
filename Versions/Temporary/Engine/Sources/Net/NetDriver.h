@@ -4,7 +4,13 @@
 
 namespace NNet
 {
+class CNodeAddress;
+class CNodeAddressSet;
+
 typedef unsigned int APPLICATION_ID;
+
+// The long transport frame header stores twice its size in a positive int32.
+constexpr int N_MAX_FRAME_SIZE = 0x3fffffff;
 
 struct SNetDriverConsts
 {
@@ -29,7 +35,9 @@ struct SNetDriverConsts
 // abstraction from SOCKET
 struct ILinksManager : public CObjectBase
 {
-	virtual bool MakeBroadcastAddr( class CNodeAddress *pRes, int nPort ) const = 0;
+	// Where to send a request that every game on the local networks should see:
+	// the broadcast address of each, at nPort.
+	virtual void MakeBroadcastAddrs( std::vector<CNodeAddress> *pRes, int nPort ) const = 0;
 	virtual bool IsLocalAddr( const CNodeAddress &test ) const = 0;
 	virtual bool Send( const CNodeAddress &dst, CMemoryStream &pkt ) const = 0;
 	virtual bool Recv( class CNodeAddress *pSrc, CMemoryStream *pPkt ) const = 0;
@@ -179,12 +187,26 @@ struct IDriver : public CObjectBase
 
 	virtual const std::string GetIP( const int nClientID ) = 0;
 	virtual const int GetPort( const int nClientID ) = 0;
+
+	// Direct peers opt in after advertising receive support during identity exchange.
+	// Default keeps other driver implementations and legacy lobby links unchanged.
+	virtual void SetPeerTransport( int nClientID, bool bReceiveBundles, bool bSendBundles ) {}
+
+	// Drivers with addressable peers can return the current IP and port in one snapshot.
+	virtual bool TryGetPeerAddress( int nClientID, CNodeAddress *pAddress ) const
+	{
+		return false;
+	}
 };
 
 NET_EXPORT IDriver *CreateNetDriver( const SNetDriverConsts &consts, bool bIsBroadcast = true );
 
 NET_EXPORT ILinksManager *CreateClientLinksManager();
 NET_EXPORT ILinksManager *CreateServerLinksManager( const int nPort );
+// Why the last Create*LinksManager returned 0: the socket call that failed, the
+// address it was given and the system's error code and message, for showing to
+// the player. Empty after a success.
+NET_EXPORT std::string GetLastLinksManagerError();
 
 NET_EXPORT void GetNOPStream( CMemoryStream *pNOP );
 

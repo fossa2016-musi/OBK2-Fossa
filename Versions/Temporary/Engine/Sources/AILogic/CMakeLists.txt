@@ -120,6 +120,7 @@ set(SOURCES
     GroupMover.cpp
     Guns.cpp
     GunsSerialize.cpp
+    HitProtection.cpp
     HitsStore.cpp
     InBuildingStates.cpp
     InEntrenchmentStates.cpp
@@ -208,12 +209,15 @@ set(SOURCES
     UnderConstructionObject.cpp
     UnitCreation.cpp
     UnitGuns.cpp
+    UnitSound.cpp
     Units.cpp
     UnitsIterators.cpp
     UnitsSegments.cpp
     UnitsSerialize.cpp
     UnitStates.cpp
+    UnitStatsModifiers.cpp
     UnitTorpedo.cpp
+    UnitTransfer.cpp
     UpdatableObject.cpp
     UpdateUnitContainer.cpp
     Weather.cpp

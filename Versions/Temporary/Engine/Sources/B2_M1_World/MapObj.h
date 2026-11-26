@@ -11,6 +11,7 @@
 #include "Stats_B2_M1/DBVisObj.h"
 #include "Stats_B2_M1/IconsSet.h"
 #include "Stats_B2_M1/SpecialAbilities.h"
+#include "Stats_B2_M1/WeaponReloadInfo.h"
 #include "UpdatableProcess.h"
 
 #include "B2_M1_World_export.h"
@@ -20,6 +21,7 @@
 #include <zconf.h>
 
 enum EUnitStatus : unsigned int;
+struct ISoundScene;
 
 const int ARMOR_FRONT = 0;
 const int ARMOR_SIDE_1 = 1;
@@ -75,6 +77,7 @@ struct B2_M1_WORLD_EXPORT SObjectStatus
 		int nPenetration = 0;
 		int nAmmo = 0;
 		int nMaxAmmo = 0;
+		std::vector<SWeaponReloadInfo> reloads;
 
 		ZEND int operator&( IBinSaver &f )
 		{
@@ -86,6 +89,7 @@ struct B2_M1_WORLD_EXPORT SObjectStatus
 			f.Add( 7, &nPenetration );
 			f.Add( 8, &nAmmo );
 			f.Add( 9, &nMaxAmmo );
+			f.Add( 10, &reloads );
 			return 0;
 		}
 
@@ -256,6 +260,9 @@ class B2_M1_WORLD_EXPORT CMapObj : public IB2MapObj
 	bool bIsSilentlyDead = false;
 
 	std::vector<uint16_t> attachedSounds;
+	float fMovementSoundVolume = -1.0f;
+	CVec3 vMovementSoundPosition;
+	std::vector<uint16_t> movementTransitionSounds;
 	//
 	bool bHasMoveAnimation = false;
 	float fAnimationSpeed = 0.0f;
@@ -327,6 +334,17 @@ protected:
 
 	void AttachSound( EAttachedSoundType eType, const NDb::SComplexSoundDesc *pSound, bool bLooped );
 	void DetachSound( EAttachedSoundType eType );
+	void PlayMovementSound( const NDb::SComplexSoundDesc *pSound, ISoundScene *pSoundScene );
+
+	float GetMovementSoundVolume() const
+	{
+		return fMovementSoundVolume >= 0.0f ? fMovementSoundVolume : 1.0f;
+	}
+
+	CVec3 GetMovementSoundPosition() const
+	{
+		return fMovementSoundVolume >= 0.0f ? vMovementSoundPosition : GetCenter();
+	}
 
 	bool IsSoundAttached( EAttachedSoundType eType ) const
 	{
@@ -602,6 +620,7 @@ public:
 	}
 
 	virtual void SetVisible( const bool bVisible, const NDb::ESeason eSeason, const bool bIsNight );
+	void UpdateMovementSound( const SAINotifyPlacement &placement, float fVolume );
 
 	virtual bool IsVisible() const
 	{

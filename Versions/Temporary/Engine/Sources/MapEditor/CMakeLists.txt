@@ -33,9 +33,11 @@ set(SOURCES
     NewObjectViewWx.cpp
     ObjectCollector.cpp
     ResourceBinary.cpp
+    ResourceIcons.cpp
     ResourceMenus.cpp
     ResourceStrings.cpp
     OpenModViewWx.cpp
+    OptionsDialogWx.cpp
     PC_BaseDialog.cpp
     ProgressViewWx.cpp
     BuildDataView.cpp

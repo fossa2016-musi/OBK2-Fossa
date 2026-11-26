@@ -292,9 +292,9 @@ void CSelector::CalcSlots( CSlotVector *pSlots, const CMapObjectsVector &objects
 				it = find_if( it, pSlots->end(), SSameSlotCompare( pSO ) );
 				if ( it == pSlots->end() )
 				{
-					SSlot slot;
-					slot.objects.push_back( pSO );
-					pSlots->push_back( slot );
+					SSlot slotNew;
+					slotNew.objects.push_back( pSO );
+					pSlots->push_back( slotNew );
 					break;
 				}
 			}
@@ -1021,6 +1021,32 @@ void CSelector::GetAreas( SShootAreas *pAreas )
 	for ( int i = 0; i < objList.size(); ++i )
 	{
 		Singleton<IAILogic>()->GetShootAreas( objList[i]->GetID(), pAreas );
+	}
+}
+
+void CSelector::GetDetectionAreas( SShootAreas *pAreas )
+{
+	pAreas->areas.clear();
+	for ( const auto &pSelected : objList )
+	{
+		if ( !IsValid( pSelected ) || !pSelected->IsAlive() || !pSelected->IsFriend() )
+		{
+			continue;
+		}
+		if ( CMOBuilding *pBuilding = dynamic_cast<CMOBuilding *>( pSelected.GetPtr() ) )
+		{
+			// Garrisoned soldiers supply the building's sight, just as they supply its weapon overlays.
+			std::vector<CMOSelectable *> passengers;
+			pBuilding->GetPassangers( &passengers );
+			for ( CMOSelectable *pPassenger : passengers )
+			{
+				Singleton<IAILogic>()->GetDetectionAreas( pPassenger->GetID(), pAreas );
+			}
+		}
+		else
+		{
+			Singleton<IAILogic>()->GetDetectionAreas( pSelected->GetID(), pAreas );
+		}
 	}
 }
 

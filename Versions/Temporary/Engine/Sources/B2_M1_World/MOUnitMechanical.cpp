@@ -5,6 +5,7 @@
 #include "IdleMechProcess.h"
 #include "Input/Bind.h"
 #include "Main/GameTimer.h"
+#include "Misc/DetMath.h"
 #include "Misc/Win32Random.h"
 #include "MOProjectile.h"
 #include "MOUnitMechanical.h"
@@ -313,8 +314,9 @@ void CMOUnitMechanical::InitAttached( const NDb::ESeason eSeason, IChooseAttache
 		for ( int j = 0; j < pStats->GetGunsSize( nID, i ); ++j )
 		{
 			const NDb::SBaseGunRPGStats &gun = pStats->GetGun( nID, i, j );
-			const NDb::SAttachedModelVisObj *pAttachedObj = gun.pAttachedGunVisObj;
-			TryToAttach( pAttachedObj, pChooseFunc, eSeason, gun.szAttachedGunLocator, ESSOT_GUNS, GetAttachedGunID( i, j ) );
+			const NDb::SAttachedModelVisObj *pGunAttachedObj = gun.pAttachedGunVisObj;
+			TryToAttach(
+					pGunAttachedObj, pChooseFunc, eSeason, gun.szAttachedGunLocator, ESSOT_GUNS, GetAttachedGunID( i, j ) );
 		}
 	}
 
@@ -502,6 +504,8 @@ void CMOUnitMechanical::GetStatus( SObjectStatus *pStatus ) const
 		SObjectStatus::SWeapon &weapon = pStatus->weapons[i];
 
 		weapon.nAmmo = GetWeaponAmmo( weapon.pWeaponID );
+		weapon.reloads = GetWeaponReloads( weapon.pWeaponID );
+		weapon.reloads.resize( weapon.nCount );
 	}
 
 	pStatus->bIsTransport = GetStatsLocal()->IsTransport();
@@ -747,13 +751,13 @@ void CMOUnitMechanical::AIUpdateShot( const SAINotifyBaseShot &_shot,
 		}
 		else if ( gun.bRecoil )
 		{
-			std::vector<NAnimation::ISkeletonAnimator::SDesiredBoneMove> mutator;
-			mutator.push_back( NAnimation::ISkeletonAnimator::SDesiredBoneMove(
-					gun.nrecoilTime, QNULL, CVec3( 0, -gun.fRecoilLength, 0 ) ) );
-			mutator.push_back(
-					NAnimation::ISkeletonAnimator::SDesiredBoneMove( gun.nRecoilShakeTime - gun.nrecoilTime, QNULL, VNULL3 ) );
-
-			pAnimator->SetBoneMutator( gun.szRecoilPoint.c_str(), currTime, mutator );
+			NAnimation::SetBoneRecoil( pAnimator,
+			                           gun.szRecoilPoint.c_str(),
+			                           mShootPoint,
+			                           currTime,
+			                           gun.fRecoilLength,
+			                           gun.nrecoilTime,
+			                           gun.nRecoilShakeTime );
 
 			CVec3 vRot;
 			SHMatrix mBasisInv, mBasis, mLocalShoot;
@@ -762,13 +766,17 @@ void CMOUnitMechanical::AIUpdateShot( const SAINotifyBaseShot &_shot,
 			Multiply( &mLocalShoot, mBasisInv, mShootPoint );
 			mLocalShoot.RotateVector( &vRot, V3_AXIS_X );
 
-			CQuat qRecoil( gun.fRecoilShakeAngle, vRot );
-			std::vector<NAnimation::ISkeletonAnimator::SDesiredBoneMove> mutatorBasis;
-			mutatorBasis.push_back(
-					NAnimation::ISkeletonAnimator::SDesiredBoneMove( (float)( gun.nRecoilShakeTime ) * 0.1, qRecoil ) );
-			mutatorBasis.push_back(
-					NAnimation::ISkeletonAnimator::SDesiredBoneMove( (float)( gun.nRecoilShakeTime ) * 0.9, QNULL ) );
-			pAnimator->SetBoneMutator( 0, currTime, mutatorBasis ); // 0 as const char *
+			// Locator scale must not amplify the configured body-shake angle.
+			if ( Normalize( &vRot ) )
+			{
+				CQuat qRecoil( gun.fRecoilShakeAngle, vRot );
+				std::vector<NAnimation::ISkeletonAnimator::SDesiredBoneMove> mutatorBasis;
+				mutatorBasis.push_back(
+						NAnimation::ISkeletonAnimator::SDesiredBoneMove( (float)( gun.nRecoilShakeTime ) * 0.1, qRecoil ) );
+				mutatorBasis.push_back(
+						NAnimation::ISkeletonAnimator::SDesiredBoneMove( (float)( gun.nRecoilShakeTime ) * 0.9, QNULL ) );
+				pAnimator->SetBoneMutator( 0, currTime, mutatorBasis );
+			}
 
 			if ( pComplexEffect != 0 && IsVisible() )
 			{
@@ -885,7 +893,7 @@ float DragCurve( float x, float d, float k )
 {
 	k = std::clamp( k, -12.0f, 12.0f );
 
-	return x / ( x + ( 1.0f - x ) * std::exp( k * ( x - d ) ) );
+	return x / ( x + ( 1.0f - x ) * NDetMath::Exp( k * ( x - d ) ) );
 }
 
 void CMOUnitMechanical::AIUpdatePlacement( const struct SAINotifyPlacement &placement,
@@ -961,7 +969,7 @@ void CMOUnitMechanical::AIUpdatePlacement( const struct SAINotifyPlacement &plac
 		}
 		bool bPlaceSegment = false;
 		bool bNewDir = bForwardMoving;
-		uint16_t wDirRange = abs( wLastTrackDir - placement.dir );
+		uint16_t wDirRange = std::abs( wLastTrackDir - placement.dir );
 		if ( nLastTrackTime < 0 || ( Singleton<IGameTimer>()->GetGameTime() - nLastTrackTime > pStats->nTrackLifetime ) ||
 		     ( wDirRange > 32768 ? wDirRange < ( 65536 - 8192 ) : wDirRange > 8192 ) )
 		{
@@ -1222,22 +1230,22 @@ IClientUpdatableProcess *CMOUnitMechanical::AIUpdateMovement( const NTimer::STim
 		{
 			bMoved = true;
 			const NDb::SMechUnitRPGStats *pStats = checked_cast<const NDb::SMechUnitRPGStats *>( GetStats() );
-			pSoundScene->AddSound( pStats->pSoundMoveStart, GetCenter(), SFX_MIX_IF_TIME_EQUALS, SAM_ADD_N_FORGET, 0, 2 );
+			PlayMovementSound( pStats->pSoundMoveStart, pSoundScene );
 			AttachSound( EAST_MOVEMENT, pStats->pSoundMoveCycle, true );
 			DetachSound( EAST_IDLE );
-			// Play exhaust only for visible units, sound is played always
+			// Exhaust requires visibility; movement audio uses the fog proximity gain.
 			if ( IsVisible() && !pStats->exhaustPoints.empty() && pStats->pEffectDiesel &&
 			     pStats->pEffectDiesel->GetSceneEffect() )
 			{
-				IScene *pScene = Scene();
+				IScene *pCurScene = Scene();
 				for ( int i = 0; i < pStats->exhaustPoints.size(); ++i )
 				{
-					pScene->AttachEffect( GetID(),
-					                      ESSOT_EXHAUST,
-					                      pStats->exhaustPoints[i],
-					                      pStats->pEffectDiesel->GetSceneEffect(),
-					                      time,
-					                      i == 0 ? ESAT_REPLACE_ON_TYPE : ESAT_NO_REPLACE );
+					pCurScene->AttachEffect( GetID(),
+					                         ESSOT_EXHAUST,
+					                         pStats->exhaustPoints[i],
+					                         pStats->pEffectDiesel->GetSceneEffect(),
+					                         time,
+					                         i == 0 ? ESAT_REPLACE_ON_TYPE : ESAT_NO_REPLACE );
 				}
 			}
 		}
@@ -1248,7 +1256,7 @@ IClientUpdatableProcess *CMOUnitMechanical::AIUpdateMovement( const NTimer::STim
 		const NDb::SMechUnitRPGStats *pStats = checked_cast<const NDb::SMechUnitRPGStats *>( GetStats() );
 		if ( pStats->pSoundMoveStop )
 		{
-			pSoundScene->AddSound( pStats->pSoundMoveStop, GetCenter(), SFX_MIX_IF_TIME_EQUALS, SAM_ADD_N_FORGET, 0, 2 );
+			PlayMovementSound( pStats->pSoundMoveStop, pSoundScene );
 		}
 		bMoved = false;
 		UpdateAmphibianJogging( false );

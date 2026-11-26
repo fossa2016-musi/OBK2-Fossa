@@ -400,6 +400,9 @@ public:
 		{
 			timeStatLastShow = 0;
 			nStatNumFrames = 0;
+			// Older saves have fewer marker kinds. Held-key overlays are transient.
+			markers.resize( _ESMT_ENUM_COUNTER );
+			markers[ESMT_DETECTION_AREA].clear();
 
 			//{ CRAP - for compability with old saves
 			if ( screensData.empty() )
@@ -479,6 +482,7 @@ class CScene : public IScene
 
 	typedef std::unordered_map<int, CPtr<NAIVisInfo::CDebugObject>> CDebugInfoObjects;
 	CDebugInfoObjects debugInfoObjects;
+	bool bLiveMultiplayer = false;
 
 	ZDATA
 	std::vector<CObj<SSceneData>> data;
@@ -650,6 +654,12 @@ public:
 	void SwitchSceneAfterLoad( const EScene eScene ) override;
 
 	bool SetupMode( ESceneMode eMode, bool bEditorMode ) override;
+	void SetLiveMultiplayer( bool bLive ) override;
+
+	bool IsLiveMultiplayer() const override
+	{
+		return bLiveMultiplayer;
+	}
 
 	bool IsEditorMode() override
 	{
@@ -818,7 +828,8 @@ public:
 	                   float fMinRadius,
 	                   float fMaxRadius,
 	                   const CVec3 &vColor,
-	                   const CVec2 &vCenter ) override;
+	                   const CVec2 &vCenter,
+	                   ESceneMarkerType eMarkerType = ESMT_SHOOT_AREA ) override;
 
 	void AddKeyPointArea( const CVec2 &vCenter, float fRadius, const CVec3 &vColor ) override;
 	void ClearKeyPointAreas() override;

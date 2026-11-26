@@ -31,17 +31,23 @@
 #include "System/Commands.h"
 #include "System/FilePath.h"
 #include "System/FileUtils.h"
+#include "System/GeneralSettings.h"
 #include "System/GResource.h"
 #include "System/SplashScreen.h"
 #include "System/VFSOperations.h"
 #include "VersionInfo.h"
 #include "WinFrame2Input.h"
 
+#include <cmath> // _set_FMA3_enable
 #include <exception>
+#include <iterator>
 #include <typeinfo>
 
-#if !BOOST_OS_WINDOWS
+#if BOOST_OS_WINDOWS
+#include <shellapi.h> // CommandLineToArgvW
+#else
 #include <cxxabi.h>
+#include <unistd.h> // getpid, for the profiling pause
 #endif
 
 #if !BOOST_OS_WINDOWS
@@ -76,6 +82,9 @@ static std::string szEditorMap;
 static std::string szEditorMod;
 // --replay=, kept here for the same reason.
 static std::string szReplayFile;
+// --replay-player=, the player a --replay= is watched as. -1 when not given,
+// which plays it as player 0, the same as the console command with no player.
+static int nReplayPlayer = -1;
 // --mission= and --campaign=, which start a mission straight from the command
 // line so nobody has to edit a config file to do it. Kept here and applied at
 // the same late point as the editor's map for the reason given there: a config
@@ -87,11 +96,33 @@ static std::string szStartCampaign;
 // because arguments are read long before autoexec.cfg and game.cfg are, and
 // anything set here would be overwritten by them.
 static bool bReplayVerify = false;
+// --exit-after-load, for the same reason: it becomes a variable the mission
+// interface reads once the map is in.
+static bool bExitAfterLoad = false;
+// --mod=, the folder under MODs to attach. Kept outside profile variables the
+// way the editor's map and mod are, since the point of it is to beat what the
+// profile remembers. The flag is separate from the string because an empty
+// --mod= is a meaningful answer, "no mod", and not the same as not asking.
+static std::string szStartMod;
+static bool bModFromCommandLine = false;
 static std::vector<std::pair<std::string, std::string>> commandLineVars;
 
 static bool ProcessCommandLine( const std::vector<std::string> &arguments );
 static int RunGame( const std::vector<std::string> &arguments );
 static int RunGameGuarded( const std::vector<std::string> &arguments );
+
+//! This process's id, for the profiling pause below to print.
+//!
+//! There is no helper for this in port/, because nothing else in the tree has
+//! wanted one; the two names differ only in spelling.
+static int CurrentProcessId()
+{
+#if BOOST_OS_WINDOWS
+	return static_cast<int>( ::GetCurrentProcessId() );
+#else
+	return static_cast<int>( ::getpid() );
+#endif
+}
 
 static void StoreBuildInfo()
 {
@@ -215,24 +246,31 @@ static int RunGameGuarded( const std::vector<std::string> &arguments )
 //! hands the program already.
 //!
 //! Windows does not: WinMain is given one string with the arguments still in it,
-//! so the quoting has to be undone here. Off Windows the shell has already done
-//! it, and better, because it knows what the user actually typed.
-static std::vector<std::string> SplitCommandLine( LPSTR lpCmdLine )
+//! so the quoting has to be undone here. CommandLineToArgvW undoes it by the rules
+//! the CRT and every launcher use to build it ("a b" groups, \" is a literal quote),
+//! so "--mission=Custom/Missions/Mission Impossible/mapinfo.xdb", which is how
+//! PowerShell, cmd and Python's subprocess all quote an argument with a space, is
+//! one argument with the quotes gone.
+//!
+//! The bracket-aware splitter this replaces kept the quotes inside the argument,
+//! so that spelling reached ProcessCommandLine starting with a quote, matched no
+//! prefix and was dropped, and the game started at the menus instead of the map.
+//! It also grouped on ' ( [ { <, which split a path such as Wittman's Korea.
+static std::vector<std::string> SplitCommandLine()
 {
 	std::vector<std::string> arguments;
-	for ( NStr::CStringIterator<char, std::string, NStr::CBracketSeparator<char, NStr::SBracketsQuoteTest<char>>> it(
-						lpCmdLine, ' ' );
-	      !it.IsEnd();
-	      it.Next() )
+	int nArgs = 0;
+	LPWSTR *pArgs = CommandLineToArgvW( GetCommandLineW(), &nArgs );
+	if ( pArgs == nullptr )
 	{
-		std::string szArgument;
-		it.Get( &szArgument );
-		NStr::TrimBoth( szArgument );
-		if ( !szArgument.empty() )
-		{
-			arguments.push_back( szArgument );
-		}
+		return arguments;
 	}
+	// pArgs[0] is the program itself, which main's argv[0] is too and is skipped there
+	for ( int i = 1; i < nArgs; ++i )
+	{
+		arguments.push_back( NStr::ToMBCS( std::wstring( pArgs[i] ) ) );
+	}
+	LocalFree( pArgs );
 	return arguments;
 }
 
@@ -243,11 +281,11 @@ static std::vector<std::string> SplitCommandLine( LPSTR lpCmdLine )
 // hPrevInstance has meant nothing since 16 bit Windows, nCmdShow is not consulted
 // because the window is created borderless at the desktop's size, and hInstance
 // is now asked for by the one place that wants it.
-int WINAPI WinMain( HINSTANCE, HINSTANCE, LPSTR lpCmdLine, int )
+int WINAPI WinMain( HINSTANCE, HINSTANCE, LPSTR, int )
 {
 	// Cover command-line/configuration work as well as the main game loop.
 	InitCrashpad( "OpenBK2 Game", REVISION_NUMBER_STR " " BUILD_DATE_TIME_STR );
-	return RunGameGuarded( SplitCommandLine( lpCmdLine ) );
+	return RunGameGuarded( SplitCommandLine() );
 }
 
 #else
@@ -263,12 +301,29 @@ int main( int argc, char *argv[] )
 
 static int RunGame( const std::vector<std::string> &arguments )
 {
+	// The x64 CRT carries FMA3 variants of sin, cos, exp, log, pow and others
+	// and picks them at runtime when the CPU has FMA, so the same build gave
+	// different simulation results on two Windows machines, which in lockstep
+	// multiplayer is an ASYNC. Turned off before anything computes, so every
+	// CPU takes the same code path. The CRT is the shared DLL, so this covers
+	// every module in the process. The x86 CRT has no such variants.
+#if BOOST_OS_WINDOWS && BOOST_ARCH_X86_64
+	(void)_set_FMA3_enable( 0 );
+#endif
+
 #if USE_MIMALLOC
 	// Retain the non-Windows allocator dependency even with link-time pruning.
 	(void)mi_version();
 #endif
 
-	NGlobal::LoadConfig( NFile::JoinPath( "..", NFile::DIR_PROFILES, "startup.cfg" ) );
+	// Migration must finish before even startup.cfg can execute nested configs.
+	std::string szSettingsError;
+	if ( !NSettings::InitializeGeneralSettings( &szSettingsError ) )
+	{
+		MessageBox( 0, szSettingsError.c_str(), "OpenBK2", MB_OK | MB_ICONERROR );
+		return 0xDEAD;
+	}
+	NGlobal::LoadConfig( "Profiles/startup.cfg" );
 	StoreBuildInfo();
 
 	// Suppress the shell's own error boxes for a missing DLL or an unreadable
@@ -352,8 +407,27 @@ static int RunGame( const std::vector<std::string> &arguments )
 	NMOD::InstantAttachMOD( "", NDb::DATABASE_MODE_GAME );
 	NProfile::LoadProfile();
 	//
-	std::string szMOD2Attach =
-			szEditorMap.empty() ? NStr::ToMBCS( NGlobal::GetVar( "current_attached_mod", "" ) ) : szEditorMod;
+	// Which mod to attach, in the order the three ways of saying it beat each
+	// other: the editor's own argument, then --mod, then what the profile
+	// remembers from the last time one was picked from the menu.
+	//
+	// --mod has to be read here rather than left to --setvar, because
+	// current_attached_mod is read on the next line and command line variables
+	// are not applied until after the configs, several steps further down. A
+	// --setvar of it would be a variable nothing goes back to look at.
+	//
+	// --mod= with nothing after it names no mod, which is how a run says "ignore
+	// the profile and start unmodded" - worth having, since attaching one is
+	// remembered and would otherwise persist into every later run.
+	std::string szMOD2Attach = NStr::ToMBCS( NGlobal::GetVar( "current_attached_mod", "" ) );
+	if ( bModFromCommandLine )
+	{
+		szMOD2Attach = szStartMod;
+	}
+	if ( !szEditorMap.empty() )
+	{
+		szMOD2Attach = szEditorMod;
+	}
 	if ( szEditorMap.empty() && !szMOD2Attach.empty() )
 	{
 		szMOD2Attach = NFile::JoinPath( NMainLoop::GetBaseDir(), NFile::DIR_MODS, szMOD2Attach );
@@ -363,8 +437,8 @@ static int RunGame( const std::vector<std::string> &arguments )
 		NMOD::InstantAttachMOD( szMOD2Attach, NDb::DATABASE_MODE_GAME );
 	}
 	//
-	NGlobal::LoadConfig( NFile::JoinPath( "..", NFile::DIR_PROFILES, "autoexec.cfg" ) );
-	NGlobal::LoadConfig( NFile::JoinPath( "..", NFile::DIR_PROFILES, "game.cfg" ) );
+	NGlobal::LoadConfig( "Profiles/autoexec.cfg" );
+	NGlobal::LoadConfig( "Profiles/game.cfg" );
 	//
 	NGlobal::SetVar( "code_version_number", REVISION_NUMBER_STR );
 	NGlobal::SetVar( "code_build_date_time", BUILD_DATE_TIME_STR );
@@ -388,6 +462,17 @@ static int RunGame( const std::vector<std::string> &arguments )
 		// Verification compares nothing without this, and a run with no console
 		// has no other way to switch it on.
 		NGlobal::SetVar( "checksum_verify", 1 );
+	}
+	// Loading a map is one blocking call, so a run that only wants to measure it
+	// has nothing to do once it returns. This is what makes the game a profiling
+	// subject: without it the process stays in the mission and the samples taken
+	// after the load bury the ones taken during it.
+	if ( bExitAfterLoad )
+	{
+		NGlobal::SetVar( "Mission.ExitAfterLoad", 1 );
+		// The phase breakdown is the number this run exists to produce, so it
+		// goes to stdout as well as to the log.
+		NGlobal::SetVar( "Mission.ReportLoadTime", 1 );
 	}
 	// Last, so an explicit --setvar overrides the defaults above as well. Routed
 	// through the console rather than SetVar so a value is typed exactly as the
@@ -434,10 +519,37 @@ static int RunGame( const std::vector<std::string> &arguments )
 	}
 	// Same point in startup for the same reason: the replay command reaches
 	// CICMission, which needs the database loaded. The file name is resolved by
-	// ReplayHistory, so this passes it through unchanged.
+	// ReplayHistory, so this passes it through unchanged. The player, when
+	// given, is the command's second argument, as the replay screen passes it.
 	else if ( !szReplayFile.empty() )
 	{
-		NGlobal::ProcessCommand( L"replay \"" + UTF8ToWide( szReplayFile ) + L"\"" );
+		std::wstring command = L"replay \"" + UTF8ToWide( szReplayFile ) + L"\"";
+		if ( nReplayPlayer >= 0 )
+		{
+			command += L" " + std::to_wstring( nReplayPlayer );
+		}
+		NGlobal::ProcessCommand( command );
+	}
+	// The mission commands above only queue an interface command; the map is
+	// loaded by the first StepApp below, in one blocking call. A profiler that
+	// attaches by process id therefore has to be running before this loop starts,
+	// and polling for the process cannot win that race: by the time the id exists
+	// the load may already be under way, and the samples that matter are the ones
+	// it would have missed.
+	//
+	// So this waits, after printing the id, which is the one piece of information
+	// the attaching side needs. Zero by default, so an ordinary run never pauses;
+	// set it with --setvar Mission.LoadProfileDelay=10. Seconds rather than
+	// milliseconds because what is being waited for is a person or a script
+	// starting another program.
+	const int nLoadProfileDelay = NGlobal::GetVar( "Mission.LoadProfileDelay", 0 );
+	if ( nLoadProfileDelay > 0 )
+	{
+		fmt::print( "map load: pid {}, waiting {} s before loading so a profiler can attach\n",
+		            CurrentProcessId(),
+		            nLoadProfileDelay );
+		fflush( stdout );
+		std::this_thread::sleep_for( std::chrono::seconds( nLoadProfileDelay ) );
 	}
 	// start
 	Cursor()->Acquire( true );
@@ -596,13 +708,76 @@ static bool ProcessCommandLine( const std::vector<std::string> &arguments )
 			bReplayVerify = true;
 			continue;
 		}
-		// --setvar name=value, repeatable. Applied after the configs, so it
-		// overrides them, which is the only way to reach a variable in a run
-		// that never shows a console.
-		const std::string varPrefix = "--setvar";
-		if ( szString.compare( 0, varPrefix.size(), varPrefix ) == 0 && szString.size() > varPrefix.size() + 1 )
+		// Leave as soon as the map is in, and report how long each phase of
+		// loading it took. For profiling a load: the work is one blocking call, so
+		// a run that stays in the mission afterwards goes on sampling a frame loop
+		// that has nothing to do with it. Pair with --mission, --campaign or
+		// --replay; on its own it reaches the menus and nothing is loaded, so
+		// nothing is reported and the game stays up.
+		if ( szString == "--exit-after-load" )
 		{
-			std::string value = szString.substr( varPrefix.size() + 1 );
+			bExitAfterLoad = true;
+			continue;
+		}
+		// --mod=<folder> attaches a mod, naming a folder under MODs the way the
+		// profile's own current_attached_mod does. Without this a mod could only
+		// be chosen from the menu, because the profile is where the choice lives
+		// and --setvar is applied long after the attach has happened.
+		//
+		// The value is a relative path, so a separator is legitimate in it, but
+		// one that climbs out of MODs is not: the attach hands it to the VFS as a
+		// resource root, and anything above that folder is not a mod.
+		const std::string startModPrefix = "--mod=";
+		if ( szString.compare( 0, startModPrefix.size(), startModPrefix ) == 0 )
+		{
+			std::string value = szString.substr( startModPrefix.size() );
+			NStr::TrimBoth( value, '"' );
+			if ( value.find_first_of( "\"\r\n;" ) != std::string::npos || value.find( ".." ) != std::string::npos )
+			{
+				MessageBox(
+						0, "Invalid --mod argument, expected a folder name under MODs.", "Attach MOD", MB_OK | MB_ICONERROR );
+				return false;
+			}
+			szStartMod = value;
+			bModFromCommandLine = true;
+			continue;
+		}
+		// --setvar name=value or --setvar=name=value, repeatable. Applied after
+		// the configs, so it overrides them, which is the only way to reach a
+		// variable in a run that never shows a console.
+		//
+		// Both spellings, because both are in use: the documentation and
+		// launch.sh's own options write it as two arguments, launch.sh hands the
+		// game one. The second argument is consumed here so that it never reaches
+		// the catch-all at the end of this loop, which would make a variable of
+		// the whole text.
+		// --window=left|right|WxH+X+Y puts the game window in a quarter of the
+		// screen or a given rectangle rather than over the whole monitor, so two
+		// instances can run side by side for multiplayer testing. Not a game
+		// variable: those are applied after the window is made, and this has to
+		// be known before, and it is not something a profile should remember.
+		const std::string windowPrefix = "--window=";
+		if ( szString.compare( 0, windowPrefix.size(), windowPrefix ) == 0 )
+		{
+			std::string value = szString.substr( windowPrefix.size() );
+			NStr::TrimBoth( value, '"' );
+			if ( !NWinFrame::SetGameWindowPlacement( value ) )
+			{
+				MessageBox( 0, "Invalid --window argument, expected left, right or WxH+X+Y.", "Window", MB_OK | MB_ICONERROR );
+				return false;
+			}
+			continue;
+		}
+		const std::string varPrefix = "--setvar=";
+		const bool bSetVarSeparate = szString == "--setvar";
+		if ( bSetVarSeparate || szString.compare( 0, varPrefix.size(), varPrefix ) == 0 )
+		{
+			if ( bSetVarSeparate && std::next( it ) == arguments.end() )
+			{
+				MessageBox( 0, "--setvar needs name=value after it.", "Set variable", MB_OK | MB_ICONERROR );
+				return false;
+			}
+			std::string value = bSetVarSeparate ? *++it : szString.substr( varPrefix.size() );
 			NStr::TrimBoth( value, '"' );
 			const std::string::size_type nEq = value.find( '=' );
 			if ( nEq == std::string::npos || nEq == 0 || value.find_first_of( "\"\r\n;" ) != std::string::npos )
@@ -624,6 +799,23 @@ static bool ProcessCommandLine( const std::vector<std::string> &arguments )
 				return false;
 			}
 			szReplayFile = value;
+			continue;
+		}
+		// --replay-player=<number> watches the --replay= as that player, which is
+		// what the replay screen's team list does. The simulation must play out
+		// the same whoever watches, so playing one replay as each player in turn
+		// is a determinism check of its own. Whether the replay has that player
+		// is only known once it is loaded, and is checked there.
+		const std::string replayPlayerPrefix = "--replay-player=";
+		if ( szString.compare( 0, replayPlayerPrefix.size(), replayPlayerPrefix ) == 0 )
+		{
+			const std::string value = szString.substr( replayPlayerPrefix.size() );
+			if ( value.empty() || value.size() > 2 || value.find_first_not_of( "0123456789" ) != std::string::npos )
+			{
+				MessageBox( 0, "Invalid --replay-player argument, expected a player number.", "Replay", MB_OK | MB_ICONERROR );
+				return false;
+			}
+			nReplayPlayer = NStr::ToInt( value );
 			continue;
 		}
 		// check for '-' at the begining
@@ -694,6 +886,12 @@ static bool ProcessCommandLine( const std::vector<std::string> &arguments )
 		}
 		// no special preferences for parsing - just store this var as integer '1'
 		NGlobal::SetVar( szString, 1 );
+	}
+
+	if ( nReplayPlayer >= 0 && szReplayFile.empty() )
+	{
+		MessageBox( 0, "--replay-player needs --replay= as well.", "Replay", MB_OK | MB_ICONERROR );
+		return false;
 	}
 	return true;
 }

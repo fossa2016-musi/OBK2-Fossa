@@ -2,6 +2,7 @@
 
 #include "Artillery.h"
 #include "Building.h"
+#include "Commands.h"
 #include "Diplomacy.h"
 #include "General.h"
 #include "Guns.h"
@@ -69,9 +70,12 @@ CTankShootEstimator::CTankShootEstimator( CAIUnit *_pOwner )
 	{
 		if ( pOwner->GetGun( i )->GetGun().nPriority == 0 )
 		{
+			// Only matching barrels share target selection. Priority zero alone also includes independent MGs.
 			int j = 0;
 			while ( j < i && ( pOwner->GetGun( j )->GetGun().nPriority != 0 ||
-			                   pOwner->GetGun( j )->IsCommonEqual( pOwner->GetGun( i ) ) ) )
+			                   pOwner->GetGun( j )->IsCommonEqual( pOwner->GetGun( i ) ) ||
+			                   pOwner->GetGun( j )->GetWeapon() != pOwner->GetGun( i )->GetWeapon() ||
+			                   pOwner->GetGun( j )->GetShellType() != pOwner->GetGun( i )->GetShellType() ) )
 			{
 				++j;
 			}
@@ -101,19 +105,19 @@ const float FindTimeToTurnToPoint( const CVec2 &vPoint, class CCommonUnit *pOwne
 	if ( pTurret != 0 )
 	{
 		int nTimeVerticalAim = 0;
-		CTurret *pTurret = pGun->GetTurret();
+		CTurret *pGunTurret = pGun->GetTurret();
 		// zero saftey check
-		if ( std::abs( pTurret->GetVerRotationSpeed() ) <= 1e-9f )
+		if ( std::abs( pGunTurret->GetVerRotationSpeed() ) <= 1e-9f )
 		{
-			nTimeVerticalAim = DirsDifference( pGun->GetVerTurnConstraint(), pTurret->GetVerCurAngle() );
+			nTimeVerticalAim = DirsDifference( pGun->GetVerTurnConstraint(), pGunTurret->GetVerCurAngle() );
 		}
 		else if ( pGun->IsBallisticTrajectory() )
 		{
-			nTimeVerticalAim =
-					DirsDifference( pGun->GetVerTurnConstraint(), pTurret->GetVerCurAngle() ) / pTurret->GetVerRotationSpeed();
+			nTimeVerticalAim = DirsDifference( pGun->GetVerTurnConstraint(), pGunTurret->GetVerCurAngle() ) /
+			                   pGunTurret->GetVerRotationSpeed();
 		}
 
-		const uint16_t wGunDir = pTurret->GetHorCurAngle() + pGun->GetGun().wDirection + wUnitDir;
+		const uint16_t wGunDir = pGunTurret->GetHorCurAngle() + pGun->GetGun().wDirection + wUnitDir;
 		const uint16_t wTurnAngle = DirsDifference( wGunDir, wDirToEnemy );
 
 		if ( wTurnAngle < wDeltaAngle )
@@ -122,7 +126,7 @@ const float FindTimeToTurnToPoint( const CVec2 &vPoint, class CCommonUnit *pOwne
 		}
 		else
 		{
-			float fTurnSpeed = pTurret->GetHorRotationSpeed();
+			float fTurnSpeed = pGunTurret->GetHorRotationSpeed();
 			if ( bMovingOwner )
 			{
 				fTurnSpeed = (std::min)( fTurnSpeed, pOwner->GetTurnSpeed() );
@@ -238,11 +242,21 @@ const float CTankShootEstimator::GetRating( CAIUnit *pEnemy, CBasicGun *pGun ) c
 	return F( fEnemyHPPercent, fTimeToGo, fEnemyKillUsTime, fKillEnemyTime, pEnemy->GetStats()->fPrice );
 }
 
+bool CTankShootEstimator::IsStationaryTarget( CAIUnit *pEnemy ) const
+{
+	// Reset's current target belongs to the active attack order. Only autonomous aircraft choices are restricted.
+	return pOwner->UsesAggressiveTargeting() ||
+	       ( pOwner->BlocksLooseAirAttacks() && IsValidObj( pEnemy ) && pEnemy->GetStats()->IsAviation() &&
+	         ( pEnemy != pCurTarget || ( pOwner->GetCurCmd() && pOwner->GetCurCmd()->IsStationaryAutoAttack() ) ) );
+}
+
 void CTankShootEstimator::ChooseGun( CBasicGun **pBestGun, int *nBestGun, CAIUnit *pEnemy )
 {
 	float fBestTime = 0;
 	*pBestGun = 0;
 	float fLargestArea2 = 0;
+	int nBestPreference = -1;
+	const bool bArtilleryTarget = pEnemy->GetStats()->IsArtillery() || pEnemy->GetArtilleryIfCrew() != 0;
 
 	CVec2 vDirToEnemy = pEnemy->GetCenterPlain() - pOwner->GetCenterPlain();
 	const float fDist = fabs( vDirToEnemy );
@@ -251,6 +265,8 @@ void CTankShootEstimator::ChooseGun( CBasicGun **pBestGun, int *nBestGun, CAIUni
 	const bool bMovingOwner = pOwner->CanRotate() && pOwner->CanMove() && !pOwner->NeedDeinstall();
 
 	const bool bArtilleryMech = pOwner->GetFirstArtilleryGun() != 0;
+	// Entrenched orders must choose a usable shot before scoring weapons that would require an approach.
+	const bool bShootWithoutMoving = IsStationaryTarget( pEnemy ) || pOwner->IsInTankPit();
 
 	const SRect enemyRect = pEnemy->GetUnitRect();
 	// площать combat rect
@@ -270,7 +286,8 @@ void CTankShootEstimator::ChooseGun( CBasicGun **pBestGun, int *nBestGun, CAIUni
 		const NDb::SWeaponRPGStats::SShell &shell = pGun->GetShell();
 
 		if ( ( dwForbidden & ( 1UL << i ) ) == 0 && pGun->GetNAmmo() > 0 &&
-		     shell.eDamageType == NDb::SWeaponRPGStats::SShell::DAMAGE_HEALTH )
+		     shell.eDamageType == NDb::SWeaponRPGStats::SShell::DAMAGE_HEALTH &&
+		     ( !bShootWithoutMoving || pGun->CanShootToUnitWOMove( pEnemy ) ) )
 		{
 			/*
 			// либо за горизонт, либо миномёт, либо прямой наводкой
@@ -383,19 +400,31 @@ void CTankShootEstimator::ChooseGun( CBasicGun **pBestGun, int *nBestGun, CAIUni
 						// очередей
 
 						const int nAmmoPerBurst = pGun->GetWeapon()->nAmmoPerBurst;
-						const int nBursts = ceil( fProbShotsToKill / nAmmoPerBurst );
+						const int nBursts = std::ceil( fProbShotsToKill / nAmmoPerBurst );
 
 						fTime += pGun->GetAimTime( false ) + ( nBursts - 1 ) * pGun->GetRelaxTime( false ) +
 						         nBursts * ( ( nAmmoPerBurst - 1 ) * pGun->GetFireRate() );
 
-						if ( *pBestGun == 0 || fTime < fBestTime )
+						// Use flames against nearby infantry without moving closer or suppressing secondary guns.
+						// WeaponType is unreliable here: several vehicle MGs are classified as heavy cannons.
+						const bool bCloseFlamethrower =
+								pEnemy->IsInfantry() && shell.etrajectory == NDb::SWeaponRPGStats::SShell::TRAJECTORY_FLAME_THROWER &&
+								pGun->CanShootToUnitWOMove( pEnemy );
+						// Do not approach artillery or its crew for a faster weapon when another has a usable shot.
+						// Keep the close-flame preference and ordinary timing within each preference level.
+						const int nPreference =
+								bCloseFlamethrower ? 2 : ( bArtilleryTarget && pGun->CanShootToUnitWOMove( pEnemy ) ? 1 : 0 );
+						if ( *pBestGun == 0 || nPreference > nBestPreference ||
+						     ( nPreference == nBestPreference && fTime < fBestTime ) )
 						{
 							*pBestGun = pGun;
 							*nBestGun = i;
 							fBestTime = fTime;
 							fLargestArea2 = shell.fArea2;
+							nBestPreference = nPreference;
 						}
-						else if ( pOwner->GetUnitAbilityDesc( NDb::ABILITY_COVER_FIRE ) != 0 && pEnemy->IsInfantry() )
+						else if ( nPreference == nBestPreference && pOwner->GetUnitAbilityDesc( NDb::ABILITY_COVER_FIRE ) != 0 &&
+						          pEnemy->IsInfantry() )
 						{
 							// Workaround for Cover Fire ability
 							// choose the gun with the largest Area2
@@ -416,6 +445,14 @@ void CTankShootEstimator::ChooseGun( CBasicGun **pBestGun, int *nBestGun, CAIUni
 
 void CTankShootEstimator::AddUnit( CAIUnit *pEnemy )
 {
+	if ( IsStationaryTarget( pEnemy ) &&
+	     ( !IsValidObj( pEnemy ) || !pEnemy->IsVisible( pOwner->GetParty() ) ||
+	       theDipl.GetDiplStatus( pOwner->GetPlayer(), pEnemy->GetPlayer() ) != EDI_ENEMY ) )
+	{
+		// A remembered or merely revealed enemy is not a currently visible target for this feature.
+		return;
+	}
+
 	theScanLimiter.TargetScanning( pOwner->GetStats()->etype );
 
 	CBasicGun *pBestLocalGun = 0;
@@ -424,7 +461,8 @@ void CTankShootEstimator::AddUnit( CAIUnit *pEnemy )
 
 	bool bChoose = true;
 	int nSoldiersCache = -1;
-	if ( pOwner->IsFreeEnemySearch() && pOwner->GetFirstArtilleryGun() != 0 )
+	if ( pOwner->IsFreeEnemySearch() && pOwner->GetFirstArtilleryGun() != 0 &&
+	     !( pOwner->BlocksLooseAirAttacks() && pEnemy->GetStats()->IsAviation() ) )
 	{
 		const float fDistToEnemy2 = fabs2( pOwner->GetCenterPlain() - vEnemyCenter );
 		// враг за горизонтом
@@ -693,7 +731,7 @@ void CSoldierShootEstimator::ChooseGun( CBasicGun **pBestGun, int *nBestGun, CAI
 
 					// очередей
 					const int nAmmoPerBurst = pGun->GetWeapon()->nAmmoPerBurst;
-					const int nBursts = ceil( fProbShotsToKill / nAmmoPerBurst );
+					const int nBursts = std::ceil( fProbShotsToKill / nAmmoPerBurst );
 
 					fTime += pGun->GetAimTime( false ) + ( nBursts - 1 ) * pGun->GetRelaxTime( false ) +
 					         nBursts * ( ( nAmmoPerBurst - 1 ) * pGun->GetFireRate() );

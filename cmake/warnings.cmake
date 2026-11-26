@@ -67,6 +67,15 @@ endfunction()
 # Two of these have no positive control yet and so rest on the weaker evidence
 # of the two, a zero count: -Wsized-deallocation and -Wstrict-null-sentinel.
 # Every other entry has been seen to fire on a snippet written for it.
+#
+# This list is the GCC list and nothing more. bk2_target_warnings picks one of
+# the two lists by compiler and does not extend either with the other, so a
+# flag written here gates no clang build, and a flag only clang accepts gates
+# nothing at all: the feature probe drops it without a word, which is what
+# makes the mistake quiet rather than a configure error. A class cleared on
+# both compilers has to be written in both lists. .diag-tmp/flag-membership.sh
+# checks each list against both compilers and is the thing to run when either
+# is touched.
 set(OBK2_WARNINGS_GCC
     -Wduplicated-cond           # if/else-if chain with a repeated condition
     -Wextra-semi                # clang's namesake is 1123 sites here, GCC's is 0
@@ -133,18 +142,6 @@ set(OBK2_WARNINGS_GCC
     # which CMake ignores, so adopting it is also the only way it reaches this
     # build.
     -Wdate-time
-    # Cleared 2026-10-17 with GCC's -Wimplicit-fallthrough=5, which is the same
-    # pass; clang reported 39 sites to GCC's 32, the extra ones being cases that
-    # fall into a default that returns. clang has only one level and it has
-    # always required the attribute rather than a comment.
-    -Wimplicit-fallthrough
-    # Cleared 2026-10-17 with GCC's -Wnon-virtual-dtor, the same pass. clang
-    # counted 87 sites where GCC counted 160, because it reports the definition
-    # and not every derived class. Its second flag catches the other half of
-    # the class, a destructor actually called on such a type, and those 11
-    # sites were records destroyed inside a std::vector.
-    -Wnon-virtual-dtor
-    -Wdelete-non-abstract-non-virtual-dtor
     # Cleared 2026-10-17, as a pair, because they are the two halves of one
     # question: does a printf-family call fit the buffer it is given.
     # -Wformat-overflow=2 was 2, both real, and one of them a defect the class
@@ -183,6 +180,12 @@ set(OBK2_WARNINGS_GCC
     # the marker, and this tree had three such comments in Russian that no
     # pattern would match; the attribute is checked by the language rather than
     # by a regex, and clang only ever accepted the attribute.
+    #
+    # The plain -Wimplicit-fallthrough stood here as well until 2026-10-25,
+    # earlier in the list and so overridden by this entry; its note recorded
+    # that the same pass cleared clang's 39 sites, GCC's 32 plus the cases that
+    # fall into a default that returns. That is a clang measurement, so it
+    # belongs in the clang list rather than as a dead token in this one.
     -Wimplicit-fallthrough=5
     # Cleared 2026-10-17. Was 160 reported sites, which were about 70 classes
     # seen twice over, once at the definition and once at every class derived
@@ -195,6 +198,16 @@ set(OBK2_WARNINGS_GCC
     # class with a virtual function already carries a vtable pointer, so this
     # adds a table entry and nothing else. The one class that needed a decision
     # is NInput::CGMORegContainer, and the reasoning is at the destructor.
+    #
+    # This entry appeared twice in this list until 2026-10-25, and
+    # -Wdelete-non-abstract-non-virtual-dtor sat beside the second copy, which
+    # is a diagnostic only clang has: g++ 14.2 rejects it, so the probe dropped
+    # it and it gated nothing anywhere, for the eight days the comment beside
+    # it claimed it covered the other half of this class. Both the duplicate
+    # and that flag are gone from here. Re-measuring it on clang, and adding it
+    # and -Wnon-virtual-dtor to the clang list where the 87 and 11 sites were
+    # actually counted, is a change of its own because it can only be gated on
+    # a fresh zero.
     -Wnon-virtual-dtor
     # Cleared 2026-10-19 together with clang's -Wenum-enum-conversion below,
     # which is the same class under a different name: GCC spells it after the
@@ -238,6 +251,41 @@ set(OBK2_WARNINGS_GCC
     # why TypeSanitizer is silent on it. Returning by value instead means
     # checking ~675 call sites for ones that hold the reference.
     #
+    # Cleared 2026-10-25. 148 sites over the 1417 units of the editor-ON tree,
+    # which is 119 in the engine and the rest mostly in ED_B2_M1, and the
+    # count is of a declaration hiding a live one of a COMPATIBLE type, which
+    # is the subset where reading the wrong variable compiles and does
+    # something. Plain -Wshadow is not this flag: it is 637 sites on clang and
+    # includes every local that happens to share a name with a member.
+    #
+    # Nearly all of it was a nested loop reusing its index, or a scope
+    # recomputing a value under the name the enclosing scope already used, and
+    # those are now named for what they hold. Four were defects:
+    #
+    #   AILogic's PathfinderTest re-picked its random tiles into a second pair
+    #     of SVectors that shadowed the pair the search reads, so the console
+    #     command searched one path 500 times instead of 500 paths.
+    #   ED_Common's AI geometry exporter declared an empty std::string over the
+    #     parameter holding the scene path, so "Source file:" in the
+    #     not-closed error named nothing.
+    #   CScripts::GetNUnitsInArea and GetUnitListInArea each read script
+    #     argument 1 a second time into a shadowing local, and the second also
+    #     built an unused second Script wrapper over the same lua_State.
+    #
+    # And one case where the parameter is deliberately ignored,
+    # CArtillery::GetNormale in the towed branch, now says so at the site.
+    #
+    # The renames went through clang-rename rather than by hand, so which uses
+    # belong to a declaration is the compiler's answer; .diag-tmp/ir-equal.py
+    # then checked that each file's LLVM IR is unchanged, which is what catches
+    # a rename that collided with an enclosing name. The flag caught one of
+    # those by itself: two nested CVariants in MechUnitRPGStatsExporter both
+    # became varValue and the sweep reported the new shadow.
+    #
+    # GCC only. clang has no -Wshadow=compatible-local at all, rejecting it as
+    # an unknown warning option, and its nearest equivalents are the whole
+    # -Wshadow family.
+    -Wshadow=compatible-local
     # GCC only, and not by omission. clang rejects -Wstrict-aliasing=3 outright
     # as an unknown warning option, and plain -Wstrict-aliasing it accepts and
     # ignores, measured against a positive control that GCC reports. The same
@@ -351,6 +399,42 @@ set(OBK2_WARNINGS_CLANG
     # measured across all 213 units rather than extrapolated, which is a
     # mechanical pass over lockstep simulation code and wants its own session.
     -Wheader-hygiene
+    # The three classes below were cleaned on 2026-10-17 with their GCC
+    # namesakes and then listed for GCC alone, so for eight days no clang build
+    # carried them and nothing would have reported a new site. Re-measured
+    # 2026-10-25 over all 1417 units of the editor-ON clang tree, 0 units
+    # failed: 0 sites each. CI's clang job is BUILD_EDITOR=OFF, so a zero here
+    # covers it.
+    #
+    # None of the three is on by default or in -Wall -Wextra on clang 22.1
+    # except the delete half, which -Wall carries; our default level does not
+    # include -Wall, so all three genuinely add coverage rather than restating
+    # it. Controls in .diag-tmp/clang-dtor-controls.cpp, all four firing under
+    # -fsyntax-only, which is what makes the syntax-only sweep above a census
+    # rather than a floor.
+    #
+    # clang counted 87 sites to GCC's 160 at the definition and 11 more where
+    # the destructor is actually called through such a base, and 39 fallthrough
+    # sites to GCC's 32, the extra ones being cases falling into a default that
+    # returns. clang has one fallthrough level and has always wanted the
+    # attribute rather than a comment, which is why GCC is gated at =5.
+    -Wnon-virtual-dtor
+    -Wdelete-non-abstract-non-virtual-dtor
+    -Wimplicit-fallthrough
+    # Measured for the first time on 2026-10-25, having been argued over since
+    # 10-22 and never counted: 0 sites over the same 1417 units. It reports a
+    # reinterpret_cast to a base that does not sit at offset 0, which silently
+    # gives a different address from the static_cast that was meant, measured
+    # here as a four-byte difference on both compilers at every optimisation
+    # level. This tree is full of multiple inheritance, so a zero was not the
+    # expected answer.
+    #
+    # Listed although clang has it on by default, which the control confirms:
+    # that default is what kept the tree at zero without anyone watching, and
+    # listing it means a clang that changes the default cannot drop the class
+    # quietly. GCC has no equivalent at all, not even under -Wall -Wextra on
+    # the control, so there is nothing to add to the GCC list.
+    -Wreinterpret-base-class
 )
 
 # MSVC is deliberately empty. No Windows toolchain was reachable when this was
@@ -389,7 +473,6 @@ set(OBK2_WARNINGS_STRICT_GCC
     # where they were measured at all: CI's GCC job builds BUILD_EDITOR=ON, so
     # an engine-only count is not the cost of adopting one of these.
     -Wcast-align=strict             # 104 engine, inert on x86 and real on ARM
-    -Wshadow=compatible-local       # 120 engine; plain -Wshadow is 637 on clang and noisy
     # Not here on purpose: -Wnull-dereference (143 sites, and nobody has read
     # 141 of them), -Wstrict-overflow (458 and documented as noisy),
     # -Wmismatched-tags (ICEs this compiler).
@@ -473,6 +556,10 @@ function(bk2_target_warnings target)
     else()
         set(wanted ${OBK2_WARNINGS_GCC})
         if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            # Replaces the GCC list rather than adding to it, which is the
+            # whole reason the two lists repeat the classes they share. See the
+            # note above OBK2_WARNINGS_GCC: a flag in the list of the compiler
+            # that does not have it is dropped by the probe and gates nothing.
             set(wanted ${OBK2_WARNINGS_CLANG})
         endif()
         if(OBK2_WARNINGS_STRICT)

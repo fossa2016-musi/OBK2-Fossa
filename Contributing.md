@@ -69,6 +69,93 @@ copying will take a while - there are **MANY** small files.
 
 # launching the game
 
+## user profiles and saved logins
+
+The game and editor use one per-user `Profiles` directory:
+
+- Windows: `%LOCALAPPDATA%\OpenBK2\Profiles` (resolved through Known Folders).
+- Linux: `$XDG_DATA_HOME/OpenBK2/Profiles`, or `~/.local/share/OpenBK2/Profiles`
+  when `XDG_DATA_HOME` is unset, empty, or relative.
+- macOS: `~/Library/Application Support/com.OpenBK2Team.OpenBK2/Profiles`
+  for an ordinary desktop app; Foundation resolves the user domain for a sandboxed app.
+
+On first launch, the installation's `Profiles` defaults are copied into a private
+staging directory and published only after the copy completes. The installation
+template is never modified. An existing user directory wins and is never merged
+with new defaults. Missing templates, incomplete profiles and write failures are
+reported before startup configurations run.
+
+The installation is located relative to the executable (`<installation>/bin`),
+independently of the working directory. For development builds and isolated test
+runs, `OPENBK2_DATA_DIR` can name the installation root and
+`OPENBK2_USER_DATA_DIR` can name an alternate application-data directory. Both
+overrides must be absolute; the latter contains `Profiles`, not its contents.
+Set both for tests against a separate installation to avoid sharing real profiles.
+
+Because the root comes from the executable's path, a symlink to `Game` resolves to
+the installation it points into, not to the directory holding the link. On Linux
+`./launch.sh --data NAME` runs one build against another game's data tree
+(`~/bk2-NAME`, with `bin/` a farm of links into the install prefix), and it does
+that by setting `OPENBK2_DATA_DIR` to the tree. Each tree should carry its own
+`app_name.txt`, so its settings and player profiles stay apart from the other
+trees'. `docs/port/DATA_TREES.md` describes the layout.
+
+To give a game variant its own local data, put `app_name.txt` in its installation
+root, beside `bin` and `Data`. A file containing `vanilla` selects
+`%LOCALAPPDATA%\OpenBK2\vanilla\Profiles` and
+`%LOCALAPPDATA%\OpenBK2\vanilla\Editor` on Windows. Linux and macOS insert the
+same subfolder beneath their application-data roots. `OPENBK2_USER_DATA_DIR`
+replaces that root; the variant subfolder is still appended. `OPENBK2_DATA_DIR`
+also determines where `app_name.txt` is read.
+
+The file accepts one UTF-8 folder name, with an optional BOM and surrounding
+whitespace. Names can contain spaces and Unicode, but must be at most 255 UTF-8
+bytes. Path separators, control characters, trailing dots, and
+[Windows reserved characters or device names](https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#naming-conventions)
+are rejected on every platform. Missing, unreadable,
+empty, invalid, or oversized files (1 KiB or more) keep the ordinary data root.
+Each variant uses the same first-run copy from installation defaults; existing
+data in the ordinary root or another variant is not moved or merged.
+
+The map editor also keeps its `Editor` folder beside `Profiles`: for example,
+`%LOCALAPPDATA%\OpenBK2\Editor` on Windows, `~/.local/share/OpenBK2/Editor` on
+Linux, and `~/Library/Application Support/com.OpenBK2Team.OpenBK2/Editor` on
+macOS. The same application-data overrides apply. The installed `Editor` folder
+is copied once, without changing it; an existing user copy wins. If neither copy
+exists, startup reports the missing folder. Settings, dialog positions, filters,
+icon caches and the editor log use the user copy. Database resources under
+`Data/Editor` still belong to the game or active mod.
+
+**File > Clear Icon Cache** deletes the user copy's `IconCache` directory without
+touching settings or installation defaults. Icons are generated again when needed;
+restart the editor to refresh icons already displayed. **File > Open Editor Folder**
+opens the user folder in the system file manager.
+
+Legacy `exec .\profiles\...` paths resolve to the user directory. Nested config
+includes can also be relative to their including file. Resource settings such as
+`game_root = ../Data/GameRoot.xdb` resolve through the existing mod-aware database.
+
+Remembered online usernames and passwords are stored together in Windows
+Credential Manager, Linux Secret Service, or macOS Keychain. Only the remember
+preference and an opaque profile identifier are stored in ordinary files.
+Credentials are saved after successful authentication. Clearing the remember
+checkbox requests their deletion. If secure storage is unavailable, login still
+works for the current session and the game reports that it cannot remember it;
+there is no plaintext fallback. Old `StoredLogin` and `StoredPassword` config
+variables are ignored and omitted from subsequent settings saves.
+
+Linux builds require `libsecret-1-dev` (libsecret 0.19 or later). Remembering a
+login also requires an available, unlocked Secret Service provider in the user's
+desktop session, such as GNOME Keyring or a compatible KDE wallet service.
+Restoring a backup of `Profiles` on another machine does not transfer its secrets.
+
+`GeneralSettings_test` exercises migration and config resolution with temporary
+directories. `SecuredSettings_test` tests credential encoding and failure cases.
+Set `OPENBK2_TEST_NATIVE_CREDENTIALS=1` when running the latter to additionally
+write, read, replace and delete a uniquely named temporary OS credential.
+
+## executable
+
 the game executable is `bin\Game.exe`. therefore, if game was installed into `C:\Games\bk2`, then `C:\Games\bk2\bin\Game.exe` should be launched.
 
 ## straight into a mission or a campaign
@@ -83,7 +170,7 @@ Game.exe --replay=my_replay
 ```
 
 on Linux `./launch.sh` passes the same three through as `--mission`, `--campaign` and
-`--replay`, and takes care of the working directory:
+`--replay`, and takes care of the environment:
 
 ```sh
 ./launch.sh release --mission Custom/Missions/Alternative/MapInfo.xdb
@@ -207,13 +294,19 @@ For automated checks, see the [Crashpad integration tests](Versions/Temporary/En
 
 # exporting Granny3D models from the editor
 
-In the object browser's `<Model>` tree, right-click a model file and choose **Export Granny3D to GLB**. The options window offers **Export textures as separate files**, **Convert textures to TGA**, and **Mirror along X axis**, all checked by default. Click **Export** to select a destination in the save dialog. Cancelling that dialog or encountering an export error returns to the options. The command reads the mounted game/mod resources without changing the database.
+In the object browser's `<Model>` tree, right-click a model file and choose **Export Granny3D to GLB**. The options window offers **Export textures as separate files**, **Convert textures to TGA**, **Mirror along X axis**, and **Include Animations object**, all checked by default. Click **Export** to select a destination in the save dialog. Cancelling that dialog or encountering an export error returns to the options. The command reads the mounted game/mod resources without changing the database.
 
-The default GLB scene contains `Geometry` and its skeleton. A separate, non-default `AIGeometry (hidden)` scene contains the collision meshes and their own rigs, keeping them out of the default view. The export uses the Model's separate Skeleton when present, otherwise Geometry's embedded skeleton, and remaps skin bindings by bone name.
+One scene contains the visible model and its collision geometry under separate roots. Reuse the source Geometry and AIGeometry `RootMesh` values and the Skeleton's `RootJoint` when creating the new VisObj. For the Elefant these are `Basis`, `AABB`, and `Basis`, respectively. If a collision root name is already in use, the export log gives its new name. Keep the collision object in the GLB so the editor can export its bounds. It has a transparent preview material and may appear solid in Blender's Solid viewport. The export uses the Model's separate Skeleton when present, otherwise Geometry's embedded skeleton, and remaps skin bindings by bone name.
 
 X mirroring applies to geometry, normals, triangle winding, skeleton bind transforms, and every animation key, including the AI rig. Uncheck it to retain the original export orientation.
 
-Skeletal animations are sampled at 30 fps into one `AllAnimations` clip: `Model.Animations` in order, then additional unique `Skeleton.Animations`. Each original clip keeps its endpoints, with a one-frame boundary before the next clip. Scene and animation extras record clip names, zero-based first/last frames, start/end seconds, and the frame rate. Set Blender's scene frame rate to 30 fps before importing to match these frame numbers. Game-controlled movement and procedural effects are not baked into the animation.
+The converter samples skeletal animations into one `AllAnimations` clip at 30 fps, taking `Model.Animations` in order and then additional unique `Skeleton.Animations`. It fits each clip's endpoint poses to the nearest whole-frame duration, with a minimum of one frame interval. The next clip starts one frame later. Scene and animation extras record each source name and its exported range. Game-controlled movement and procedural effects remain runtime features.
+
+**Include Animations object** adds empty markers such as `DEATH01` under an `Animations` object for clips with a recognized AnimB2 type. Skeleton export reads their integer `StartTime` and `EndTime` properties and recreates the animation resources. Clearing the option exports the same animated timeline without the markers.
+
+**Set the Blender scene to 30 fps before importing the exported GLB** so the keyframes line up with the clip markers. Enable **Custom Properties** when exporting from Blender. See [Importing a Map Editor GLB into Blender](OBK2_Examples/GLB_format_usage/Usage.md#importing-a-map-editor-glb-into-blender).
+
+Blender's glTF importer offers **Disable Bone Shape** to suppress the helper icosphere in its `glTF_not_exported` collection.
 
 By default, textures are converted to TGA and written into a `<GLB name>_textures` folder beside the GLB, which references those files directly. Special characters in folder/file names are escaped for portable relative paths. Keep the GLB and its texture folder together when moving the export. TGA references target Blender's image loader and are outside standard glTF image support. Unchecking TGA conversion writes original DDS files with PNG fallbacks instead. Unchecking separate files disables TGA conversion and embeds original DDS bytes through `MSFT_texture_dds`, plus PNG fallbacks, as before.
 
@@ -340,6 +433,13 @@ CI runs the same target after the build and fails when it changes anything, so a
 
 the schema only makes the field exist. it takes effect once `.xdb` records set it, and new buttons or abilities also need UI records. [OBK2_Examples](OBK2_Examples) holds the data-side counterparts of recent features. read those, and [OBK2_Examples/StratBomberSelectionButtonImpl/note.txt](OBK2_Examples/StratBomberSelectionButtonImpl/note.txt) in particular, before adding a similar feature. player-visible changes go in [Changes.md](Changes.md).
 
+# simulation visibility queries
+
+[`CGlobalWarFog::GetNormalizedDistanceToVisibleTerrain`](docs/visible-terrain-distance.md)
+returns a unit's or position's normalized distance to a specified side's visible
+terrain. The guide covers AI coordinate units, camouflage, script reveals,
+simulation timing and how the distance limit bounds query cost.
+
 # unit tests and benchmarks
 
 tests and benchmarks are `EXCLUDE_FROM_ALL`, so a normal build never touches them.
@@ -425,6 +525,10 @@ play that recording back comparing the checksums it took the first time. all of 
 driven by global variables, which is why this section exists: several are named nothing
 like what they do, and two are dead.
 
+For the packet routes in custom and LAN matches, the room ping measurement,
+and the delay between issuing an order and executing it, see
+[How clients communicate in a multiplayer match](docs/multiplayer-networking.md).
+
 ## setting a variable
 
 three ways, each overriding the one before it:
@@ -437,7 +541,8 @@ setvar count_checksum = 1               # typed in the in-game console, tilde ke
 
 the command line form is applied after the config files and after the defaults that
 `--replay-verify` sets, so it always wins. it takes no spaces around the `=`, where the
-console and the config files want them.
+console and the config files want them. `--setvar=count_checksum=1`, as one argument,
+does the same.
 
 a variable needs no declaration in the code to be settable. most of the ones below are
 read with `NGlobal::GetVar( "name", default )` and nothing else, so a typo in the name is
@@ -489,6 +594,12 @@ than success. that makes it usable from a script, with one caveat: a sanitizer b
 **replaces the exit status with 66** whenever the sanitizer reported anything, so under
 `*-asan` or `*-tsan` read the "checksums matched" line instead of the status.
 
+for long recordings, `--setvar=replay_verify_speed=10` runs an unattended verification
+at the maximum normal game speed (11 times real time). it still executes every simulation
+segment and compares every recorded sample. the default, -1, leaves the speed controls
+alone; 0 through 10 select normal through maximum speed and override automatic slowdown
+only during `--replay-verify`.
+
 verify a replay against the build that recorded it before comparing anything else.
 only then is a difference between two configurations meaningful:
 
@@ -503,6 +614,26 @@ been rebuilt or the map has been edited since. the line is deliberately not a ve
 build ids differ between a release build and a sanitizer build of identical sources, and
 comparing those two is the ordinary case, so the report names the configurations and
 leaves the conclusion to whoever knows which comparison they meant.
+
+### as which player
+
+a replay is played as player 0 unless told otherwise. `--replay-player N` plays it as
+player N, the way picking a team on the replay screen does, and `Game` takes it as
+`--replay-player=N`. the console form is `replay "my_replay" N`.
+
+the simulation must come out the same whoever watches, so verifying one replay as each
+player who was in the game is a check of its own: a divergence that appears for some
+players and not others is simulation code reading which player is local. a number the
+replay has no player for is refused with a message rather than played.
+
+```
+for p in 0 1 2 3; do
+  ./launch.sh release --data fotr --replay my_replay --replay-player $p --verify; echo "$p -> $?"
+done
+```
+
+a replay recorded by a build with a command type this build does not have stops before
+the first such command, says where, and fails the verification.
 
 ## the variables
 

@@ -1,10 +1,12 @@
 #include "stdafx.h"
 
+#include "3Dmotor/DBScene.h"
 #include "AILogic/DBAIConsts.h"
 #include "B2_M1_World/ClientAckManager.h"
 #include "CClientGameConsts.h"
 #include "Common_RTS_AI/Pathfinders.h"
 #include "DBConsts.h"
+#include "DBFlags.h"
 #include "DBGameRoot.h"
 #include "DBMPConsts.h"
 #include "DebugTools/DebugInfoManager.h"
@@ -23,10 +25,15 @@
 #include "Sound/SFX.h"
 #include "Sound/SoundScene.h"
 #include "Stats_B2_M1/IconsSet.h"
+#include "System/GeneralSettings.h"
+#include "System/Streams.h"
+#include "System/Text.h"
+#include "System/VFSOperations.h"
 #include "UI/CommandParam.h"
 #include "UI/DBUserInterface.h"
 #include "UI/UI.h"
 #include "UISpecificB2/DBUISpecificB2.h"
+#include "UnitIconCache.h"
 
 #include "GameX_export.h"
 #include "Main_export.h"
@@ -112,6 +119,9 @@ GAMEX_EXPORT bool Initialize()
 
 		//MP to UI message manager
 		NSingleton::RegisterSingleton( CreateMPManager(), IMPToUIManager::tidTypeID );
+
+		// unit icons at the resolution of the screen
+		NUnitIcons::Initialize();
 	}
 	catch ( ... )
 	{
@@ -148,6 +158,8 @@ void InitConsts()
 GAMEX_EXPORT void PostStorageInitialize()
 {
 	InitConsts();
+	// the database may now hold another mod's units
+	NUnitIcons::Reset();
 	// This common hook also handles campaign/tutorial selection detaching a mod.
 	if ( bMPDataVersionChecksumInitialized )
 	{
@@ -172,6 +184,11 @@ const TYPE *GetConsts( const std::string &szVarName )
 		return 0;
 	}
 	NI_VERIFY( !NStr::IsDecNumber( szValue ), "Deprecated way to identify resources. Use DBID instead!", return 0 );
+	if ( const auto *pSettings = NSettings::GetGeneralSettings() )
+	{
+		// Legacy ../Data references remain DB-relative, preserving mod precedence.
+		szValue = pSettings->ResolveResourceID( szValue );
+	}
 	return NDb::Get<TYPE>( CDBID( szValue ) );
 }
 
@@ -306,6 +323,188 @@ bool IsSideAvailable( const NDb::SMultiplayerConsts *pMPConsts, const int nCount
 		return false;
 	}
 	return !pSide->techLevels[nTechLevel].bDisabled;
+}
+
+// The flag pAuthority used in nYear, or 0. Periods are tried in the order they
+// are listed, so a year in which the flag changed takes the first.
+static const NDb::SFlagImage *GetAuthorityFlag( const NDb::SFlagAuthority *pAuthority, const int nYear )
+{
+	if ( !pAuthority )
+	{
+		return 0;
+	}
+	for ( const NDb::SFlagAuthority::SPeriod &period : pAuthority->periods )
+	{
+		const bool bStarted = period.nFromYear == 0 || period.nFromYear <= nYear;
+		const bool bNotEnded = period.nToYear == 0 || nYear <= period.nToYear;
+		if ( bStarted && bNotEnded && period.pImage )
+		{
+			return period.pImage;
+		}
+	}
+	return 0;
+}
+
+// The record that recognises multiplayer data without flag references of its
+// own, or 0 when no installed archive supplies one.
+static const NDb::SFlagMapping *GetFlagMapping()
+{
+	return NDb::Get<NDb::SFlagMapping>( CDBID( "Flags/Mapping.xdb" ) );
+}
+
+// FNV-1a, 64 bits, of a file in the game's file system, as 16 lowercase hex
+// digits; empty when the file cannot be read. It only has to tell apart the
+// handful of icon files the mapping lists, not resist anyone.
+static std::string HashGameFile( const std::string &szFileName )
+{
+	CFileStream stream( NVFS::GetMainVFS(), szFileName );
+	if ( !stream.IsOk() || stream.GetSize() <= 0 )
+	{
+		return std::string();
+	}
+	std::vector<uint8_t> data( stream.GetSize() );
+	stream.Read( data.data(), static_cast<int>( data.size() ) );
+	uint64_t nHash = 0xcbf29ce484222325ull;
+	for ( const uint8_t c : data )
+	{
+		nHash = ( nHash ^ c ) * 0x100000001b3ull;
+	}
+	return fmt::format( "{:016x}", nHash );
+}
+
+// A tech level name as the mapping compares it: every kind of dash folded to a
+// hyphen and white space trimmed from both ends, so that the em dash of the
+// Russian editions, the en dash and the hyphen all name the same years.
+static std::wstring NormalizeTechLevelName( const std::wstring &wszName )
+{
+	std::wstring wszRes;
+	for ( const wchar_t c : wszName )
+	{
+		const bool bDash = c == L'-' || ( c >= 0x2010 && c <= 0x2015 ) || c == 0x2212;
+		wszRes += bDash ? L'-' : c;
+	}
+	const wchar_t *pszSpace = L" \t\r\n\u00a0";
+	const size_t nFirst = wszRes.find_first_not_of( pszSpace );
+	if ( nFirst == std::wstring::npos )
+	{
+		return std::wstring();
+	}
+	return wszRes.substr( nFirst, wszRes.find_last_not_of( pszSpace ) - nFirst + 1 );
+}
+
+// The first year nTechLevel represents: its own FromYear, or else the mapping's
+// entry for its name; 0 when neither knows.
+static int
+GetTechLevelYear( const NDb::SMultiplayerConsts *pMPConsts, const NDb::SFlagMapping *pMapping, const int nTechLevel )
+{
+	const NDb::SMultiplayerTechLevel &techLevel = pMPConsts->techLevels[nTechLevel];
+	if ( techLevel.nFromYear != 0 || !pMapping )
+	{
+		return techLevel.nFromYear;
+	}
+	const std::wstring wszName = NormalizeTechLevelName( NText::GetText( techLevel.szNameFileRef ) );
+	if ( wszName.empty() )
+	{
+		return 0;
+	}
+	for ( const NDb::SFlagMapping::STechLevel &entry : pMapping->techLevels )
+	{
+		if ( NormalizeTechLevelName( NStr::ToUnicode( entry.szName ) ) == wszName )
+		{
+			return entry.nFromYear;
+		}
+	}
+	return 0;
+}
+
+// The flag of the first of pTerritory's governments that has one for nYear, or 0.
+static const NDb::SFlagImage *GetTerritoryFlag( const NDb::SFlagTerritory *pTerritory, const int nYear )
+{
+	if ( !pTerritory )
+	{
+		return 0;
+	}
+	for ( const CDBPtr<NDb::SFlagAuthority> &pAuthority : pTerritory->authorities )
+	{
+		if ( const NDb::SFlagImage *pImage = GetAuthorityFlag( pAuthority, nYear ) )
+		{
+			return pImage;
+		}
+	}
+	return 0;
+}
+
+// The drawing the mapping gives pIcon, recognised by the bytes of its image
+// file, for nYear, or 0. Only an entry's Image works without a year; a
+// territory or a government needs one.
+static const NDb::SFlagImage *
+GetMappedIconFlag( const NDb::SFlagMapping *pMapping, const NDb::STexture *pIcon, const int nYear )
+{
+	if ( !pMapping || !pIcon )
+	{
+		return 0;
+	}
+	const std::string szHash = HashGameFile( pIcon->szDestName );
+	if ( szHash.empty() )
+	{
+		return 0;
+	}
+	for ( const NDb::SFlagMapping::SIcon &entry : pMapping->icons )
+	{
+		if ( entry.szImageHash != szHash )
+		{
+			continue;
+		}
+		if ( entry.pImage )
+		{
+			return entry.pImage;
+		}
+		if ( nYear == 0 )
+		{
+			return 0;
+		}
+		const NDb::SFlagImage *pImage = GetAuthorityFlag( entry.pAuthority, nYear );
+		return pImage ? pImage : GetTerritoryFlag( entry.pTerritory, nYear );
+	}
+	return 0;
+}
+
+std::string GetSideFlagImage( const NDb::SMultiplayerConsts *pMPConsts, const int nCountry, const int nTechLevel )
+{
+	const NDb::SMultiplayerSide *pSide = GetMultiplayerSide( pMPConsts, nCountry );
+	if ( !pSide || nTechLevel < 0 || nTechLevel >= pMPConsts->techLevels.size() )
+	{
+		return std::string();
+	}
+	const NDb::SFlagMapping *pMapping = GetFlagMapping();
+	const int nYear = GetTechLevelYear( pMPConsts, pMapping, nTechLevel );
+
+	// The side's own references come first, so data that names its flags is
+	// never second-guessed by the mapping.
+	const NDb::SFlagImage *pImage = 0;
+	if ( pSide->pFlagAuthority || pSide->pFlagTerritory )
+	{
+		if ( nYear != 0 )
+		{
+			pImage = GetAuthorityFlag( pSide->pFlagAuthority, nYear );
+			if ( !pImage )
+			{
+				pImage = GetTerritoryFlag( pSide->pFlagTerritory, nYear );
+			}
+		}
+	}
+	else
+	{
+		pImage = GetMappedIconFlag( pMapping, pSide->pListItemIcon, nYear );
+	}
+	return pImage ? std::string( pImage->szImage ) : std::string();
+}
+
+std::string GetRandomCountryImage( const NDb::SMultiplayerConsts *pMPConsts )
+{
+	const NDb::SFlagImage *pImage =
+			pMPConsts ? GetMappedIconFlag( GetFlagMapping(), pMPConsts->pRandomCountryIcon, 0 ) : 0;
+	return pImage ? std::string( pImage->szImage ) : std::string();
 }
 
 }; // namespace NGameX

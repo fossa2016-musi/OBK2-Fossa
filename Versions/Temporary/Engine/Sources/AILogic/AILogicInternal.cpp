@@ -89,7 +89,7 @@ extern CUnits units;
 extern CEventUpdater updater;
 extern CStaticObjects theStatObjs;
 extern CExecutorContainer theExecutorContainer;
-NTimer::STime curTime;
+AILOGIC_EXPORT NTimer::STime curTime;
 extern CHitsStore theHitsStore;
 extern CDiplomacy theDipl;
 extern CGlobalWarFog theWarFog;
@@ -392,8 +392,7 @@ CObjectBase *CAILogic::AddObject( const int nUniqueID,
 						pResult = CAIUnit::GetUnitByUniqueID( id );
 						scripts.AddObjToScriptGroup( CAIUnit::GetUnitByUniqueID( id ), object.nScriptID );
 
-						if ( !NGlobal::GetVar( "nogeneral", 0 ) && !theDipl.IsNetGame() && !bInitialization &&
-						     theSupremeBeing.IsMobileReinforcement( theDipl.GetNParty( nPlayer ), object.nScriptID ) )
+						if ( !bInitialization && theSupremeBeing.IsMobileReinforcement( nPlayer, object.nScriptID ) )
 						{
 							theSupremeBeing.AddReinforcement( CAIUnit::GetUnitByUniqueID( id ) );
 						}
@@ -893,9 +892,9 @@ void CAILogic::InitLinks( LinkInfo &linksInfo )
 						}
 						else if ( CArtillery *pArtillery = dynamic_cast<CArtillery *>( pObj ) )
 						{
-							if ( CAITransportUnit *pTransport = dynamic_cast<CAITransportUnit *>( pUnit ) )
+							if ( CAITransportUnit *pArtTransport = dynamic_cast<CAITransportUnit *>( pUnit ) )
 							{
-								LinkArtilleryWithTransport( pArtillery, pTransport );
+								LinkArtilleryWithTransport( pArtillery, pArtTransport );
 							}
 						}
 						// линковка с юнитом
@@ -1049,7 +1048,7 @@ void CAILogic::LaunchStartCommand( const SAIStartCommand &startCommand, CObjectB
 	}
 	cmd.vPos = startCommand.vPos;
 
-	const uint16_t wGroup = theGroupLogic.GenerateGroupNumber();
+	const uint16_t wGroup = theGroupLogic.GenerateSimulationGroupNumber();
 	theGroupLogic.RegisterGroup( pUnitsBuffer, nSize, wGroup );
 	theGroupLogic.GroupCommand( cmd, wGroup, true );
 	theGroupLogic.UnregisterGroup( wGroup );
@@ -1216,7 +1215,7 @@ void CAILogic::Init( ICheckSumLog *_pCheckSumLog,
 	pScenarioTracker = _pScenarioTracker;
 
 	CExistingObject::Init();
-	SConsts::Load();
+	SConsts::Load( pConsts ? pConsts->pAIPropertyConsts.GetPtr() : nullptr );
 	SConsts::InitPriorities( pConsts->unitTypesPriorities );
 
 	Singleton<CCommonPathFinder>()->Init();
@@ -1225,7 +1224,7 @@ void CAILogic::Init( ICheckSumLog *_pCheckSumLog,
 	theUnitCreation.SetConsts( pConsts );
 	//theFeedBackSystem.Init( pConsts );
 
-	theDipl.Load( pMapInfo->diplomacies );
+	theDipl.Load( pMapInfo->diplomacies, pMapInfo );
 	theExecutorContainer.Init();
 
 	theStatistics.Init();
@@ -1315,7 +1314,7 @@ void CAILogic::InitAfterMapLoad( const struct NDb::SMapInfo *pMapInfo )
 	UpdateUnitsOnBridges();
 
 	// init general
-	if ( !theDipl.IsNetGame() )
+	if ( !theDipl.IsNetGame() || GetScenarioTracker()->IsCooperative() )
 	{
 		std::list<CCommonUnit *> pUnits;
 		for ( CGlobalIter iter( 0, ANY_PARTY ); !iter.IsFinished(); iter.Iterate() )
@@ -1326,9 +1325,9 @@ void CAILogic::InitAfterMapLoad( const struct NDb::SMapInfo *pMapInfo )
 		theSupremeBeing.Init( pMapInfo );
 		theSupremeBeing.GiveNewUnitsToGenerals( pUnits );
 	}
-	else if ( GetScenarioTracker()->GetGameType() == IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+	if ( GetScenarioTracker()->IsMultiplayer() )
 	{
-		// Call starting units reinforcement for this game mode
+		// Apply the map's starting-army rule; COOP bot armies remain map-controlled.
 		theReinfArray.PlaceInitialUnits();
 	}
 
@@ -1405,6 +1404,16 @@ void CAILogic::UpdateCheckSum( bool bSend )
 
 		//CONSOLE_BUFFER_LOG2( 10, StrFmt( "%ul", checkSum ), 0, true );
 		theShellsStore.UpdateCheckSum( &checkSum );
+
+		if ( GetScenarioTracker()->IsCooperative() )
+		{
+			// Scripted orders and strategic AI can diverge before unit positions do.
+			CPtr<IBinSaver> pCheckSumSaver = CreateCheckSumSaver( &checkSum, nullptr, curTime );
+			scripts.SerializeCommandQueue( *pCheckSumSaver );
+			int nScriptOutcome = GetScenarioTracker()->GetScriptOutcome();
+			pCheckSumSaver->Add( 21, &nScriptOutcome );
+			pCheckSumSaver->Add( 22, &theSupremeBeing );
+		}
 
 		//CPtr<IBinSaver> pCheckSumSaver = CreateCheckSumSaver( &checkSum, pCheckSumLog, curTime );
 		//GetTerrain()->operator&( *pCheckSumSaver );
@@ -1636,6 +1645,12 @@ void CAILogic::UnitCommand( SAIUnitCmd *pCommand, const uint16_t wGroupID, const
 	switch ( pCommand->nCmdType )
 	{
 		case ACTION_COMMAND_ORDER:
+			// Reject invalid indices before looking up the player's reinforcement controller.
+			if ( nPlayer < 0 || nPlayer >= theReinfArray.size() || pCommand->nNumber < 0 ||
+			     pCommand->nNumber >= NDb::_RT_NONE )
+			{
+				break;
+			}
 			theReinfArray[nPlayer].AddCallReinforcementCommand( NDb::EReinforcementType( pCommand->nNumber ),
 			                                                    pCommand->vPos );
 			break;
@@ -1660,9 +1675,10 @@ const int CAILogic::GenerateGroupNumber()
 	return theGroupLogic.GenerateGroupNumber();
 }
 
-void CAILogic::RegisterGroup( const std::vector<int> &vIDs, const int nGroup )
+void CAILogic::RegisterGroup( const std::vector<int> &vIDs, const int nGroup, bool bPlayerCommand )
 {
-	theGroupLogic.RegisterGroup( vIDs, nGroup );
+	// Revalidate synchronized player selections at execution time; scripts retain their explicit control of units.
+	theGroupLogic.RegisterGroup( vIDs, nGroup, bPlayerCommand && theDipl.IsNetGame() );
 }
 
 void CAILogic::RegisterGroup( CObjectBase **pUnitsBuffer, const int nLen, const uint16_t wGroup )
@@ -1798,6 +1814,38 @@ void CAILogic::GetShootAreas( int nUnitID, SShootAreas *pAreas )
 			{
 				pAreas->areas.push_back( *it );
 			}
+		}
+	}
+}
+
+void CAILogic::GetDetectionAreas( int nUnitID, SShootAreas *pAreas )
+{
+	CLinkObject *pObject = CLinkObject::GetObjectByUniqueId( nUnitID );
+	if ( !pObject || !pObject->IsRefValid() )
+	{
+		return;
+	}
+	if ( CFormation *pFormation = dynamic_cast<CFormation *>( pObject ) )
+	{
+		// A selected squad has one fog observer per living soldier.
+		for ( int i = 0; i < pFormation->Size(); ++i )
+		{
+			if ( IsValidObj( ( *pFormation )[i] ) )
+			{
+				GetDetectionAreas( ( *pFormation )[i]->GetUniqueId(), pAreas );
+			}
+		}
+	}
+	else if ( CAIUnit *pUnit = dynamic_cast<CAIUnit *>( pObject ) )
+	{
+		const float fRadius = theWarFog.GetDetectionRadius( nUnitID );
+		if ( pUnit->IsAlive() && fRadius > 0.0f )
+		{
+			SShootArea area;
+			area.eType = SShootArea::ESAT_DETECTION;
+			area.vCenter3D = CVec3( pUnit->GetCenterPlain(), 0.0f );
+			area.fMaxR = fRadius;
+			pAreas->areas.push_back( area );
 		}
 	}
 }
@@ -2162,10 +2210,16 @@ static void PathfinderTest( const std::string &szID, const std::vector<std::wstr
 		}
 		else
 		{
-			SVector vStartTile( NRandom::Random( 0, nMaxX ), NRandom::Random( 0, nMaxY ) );
+			// Pick the next pair of tiles, rather than declaring a second pair
+			// that shadows the one the search above reads: these two lines
+			// said SVector vStartTile( ... ) until 2026-10-25, so every one of
+			// the 500 iterations searched the same path the first two draws
+			// chose. The draws themselves are unchanged in number and order,
+			// so the shared generator's stream is what it was.
+			vStartTile = SVector( NRandom::Random( 0, nMaxX ), NRandom::Random( 0, nMaxY ) );
 			RecordRandomCall();
 			RecordRandomCall();
-			SVector vFinishTile( NRandom::Random( 0, nMaxX ), NRandom::Random( 0, nMaxY ) );
+			vFinishTile = SVector( NRandom::Random( 0, nMaxX ), NRandom::Random( 0, nMaxY ) );
 			RecordRandomCall();
 			RecordRandomCall();
 		}

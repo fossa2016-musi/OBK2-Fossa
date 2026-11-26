@@ -1,5 +1,8 @@
 #pragma once
 
+#include "Net/NetAddress.h"
+#include "PeerConnectionRoute.h"
+
 class CNetPacket;
 
 struct IConnection : public CObjectBase
@@ -13,6 +16,16 @@ public:
 	virtual CNetPacket *GetPacket() = 0;
 
 	virtual bool IsAlive() const = 0;
+
+	virtual bool GetPeerAddress( NNet::CNodeAddress *address ) const
+	{
+		return false;
+	}
+
+	virtual EPeerConnectionRoute GetRoute() const
+	{
+		return EPeerConnectionRoute::Direct;
+	}
 
 	virtual void TogglePauseNet( const bool bPause ) const {}
 };

@@ -3,6 +3,8 @@
 #include "Obstacle.h"
 #include "ShootEstimator.h"
 
+#include "AILogic_export.h"
+
 #include <cstdint>
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -54,6 +56,7 @@ class CTankShootEstimator : public IShootEstimator
 	//const float FindTimeToTurn( CAIUnit *pEnemy, CBasicGun *pGun ) const;
 	// выбрать gun для pEnemy
 	void ChooseGun( CBasicGun **pBestGun, int *nBestGun, CAIUnit *pEnemy );
+	bool IsStationaryTarget( CAIUnit *pEnemy ) const;
 
 	const float GetRating( CAIUnit *pEnemy, CBasicGun *pGun ) const;
 	const float GetRating( const SUnitBaseRPGStats *pStats, const CVec2 &vCenter, CBasicGun *pGun ) const;
@@ -64,7 +67,7 @@ public:
 	{
 	}
 
-	explicit CTankShootEstimator( class CAIUnit *pOwner );
+	AILOGIC_EXPORT explicit CTankShootEstimator( class CAIUnit *pOwner );
 
 	void Reset( class CAIUnit *pCurEnemy, const bool bDamageUpdated, const uint32_t dwForbidden ) override;
 	void AddUnit( class CAIUnit *pEnemy ) override;

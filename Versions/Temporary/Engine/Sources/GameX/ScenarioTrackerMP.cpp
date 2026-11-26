@@ -2,6 +2,7 @@
 
 #include "AILogic/B2AI.h"
 #include "AILogic/DBAIConsts.h"
+#include "B2_M1_World/MapObj.h"
 #include "B2_M1_World/MissionObjectiveStates.h"
 #include "GetConsts.h"
 #include "InterfaceState.h"
@@ -15,6 +16,7 @@
 #include "GameX_export.h"
 
 #include <algorithm>
+#include <limits>
 
 #include <fmt/format.h>
 #include <zconf.h>
@@ -39,6 +41,13 @@ CScenarioTrackerMultiplayer::CScenarioTrackerMultiplayer()
 {
 }
 
+bool CScenarioTrackerMultiplayer::IsMapControlledPlayer( int nPlayer ) const
+{
+	const NDb::SMapInfo *pMap = pMission ? pMission.GetPtr() : pLastMission.GetPtr();
+	return IsCooperative() && pMap && nPlayer >= 0 && nPlayer < pMap->players.size() &&
+	       pMap->players[nPlayer].nDiplomacySide != 2 && pMap->players[nPlayer].ePlayerType == NDb::AI_BOT;
+}
+
 const NDb::SReinforcement *CScenarioTrackerMultiplayer::GetReinforcement( int nPlayer,
                                                                           NDb::EReinforcementType eType ) const
 {
@@ -58,7 +67,7 @@ const NDb::SReinforcement *CScenarioTrackerMultiplayer::GetReinforcement( int nP
 int CScenarioTrackerMultiplayer::GetReinforcementCallsLeft( int nPlayer )
 {
 	NI_VERIFY( nPlayer >= 0 && nPlayer < players.size(), "Index out of range", return 0 );
-	if ( bNoKeyBuildings || eType == EGT_MULTI_FLAG_CONTROL )
+	if ( bNoKeyBuildings || IsMultiplayer() )
 	{
 		return players[nPlayer].nReinforcementCallsLeft;
 	}
@@ -82,9 +91,15 @@ void CScenarioTrackerMultiplayer::DecreaseReinforcementCallsLeft( int nPlayer, i
 		++players[nPlayer].nReinforcementCallsUsed;
 	}
 
-	if ( bNoKeyBuildings || eType == EGT_MULTI_FLAG_CONTROL )
+	if ( bNoKeyBuildings || IsMultiplayer() )
 	{
-		players[nPlayer].nReinforcementCallsLeft = (std::max)( players[nPlayer].nReinforcementCallsLeft - nActualCalls, 0 );
+		int &nLeft = players[nPlayer].nReinforcementCallsLeft;
+		// Unlimited players still record calls used, but grants and spends must preserve the sentinel.
+		if ( GetValidatePlayerReinforcements() && nLeft == IAIScenarioTracker::INFINITE_CALLS )
+		{
+			return;
+		}
+		nLeft = (std::max)( nLeft, nActualCalls ) - nActualCalls;
 	}
 }
 
@@ -124,6 +139,16 @@ void CScenarioTrackerMultiplayer::MissionStart( const NDb::SMapInfo *_pMission, 
 	pMission = _pMission;
 	pLastMission = 0;
 	bMissionWon = false;
+	nScriptResult = 0;
+	nMultiplayerDifficulty = 0;
+	bSpawnStartingUnits = true;
+	bAddReinfsWithTimer = true;
+	bBaseReinforcementBonuses = true;
+	bValidatePlayerReinforcements = true;
+	bDisableReinforcementOverride = false;
+	nOnBaseCaptureReinfPointsGain = 1;
+	nOnBaseLostReinfPointsLoss = -1;
+	ResetObjectives();
 
 	nSecondsToReinf = 0;
 
@@ -163,7 +188,7 @@ void CScenarioTrackerMultiplayer::MissionStart( const NDb::SMapInfo *_pMission, 
 	{
 		SPlayerInfo &player = players[i];
 		SearchAvalableReinforcements( pMission, &player.reinforcementTypes, 0, i );
-		if ( eType == EGT_MULTI_FLAG_CONTROL )
+		if ( IsMultiplayer() )
 		{
 			player.nReinforcementCallsLeft = pMission->players[i].nReinforcementCalls;
 		}
@@ -187,7 +212,8 @@ void CScenarioTrackerMultiplayer::MissionStart( const NDb::SMapInfo *_pMission, 
 		}
 		else
 		{
-			players[i].bPresent = false; // The rest have to be added explicitly
+			// Bots exist before map units load, without occupying a network peer slot.
+			players[i].bPresent = IsMapControlledPlayer( i );
 		}
 
 		players[i].timeKeyPointsOwned = 0;
@@ -209,6 +235,12 @@ void CScenarioTrackerMultiplayer::MissionStart( const NDb::SMapInfo *_pMission, 
 		}
 
 		UpdateReinforcements( i );
+		if ( IsMapControlledPlayer( i ) && pUIConsts )
+		{
+			players[i].playerColor.dwColor = pUIConsts->playersColors.enemyInfo.nColor | 0xFF000000;
+			players[i].playerColor.pUnitFullInfo = pUIConsts->playersColors.enemyInfo.pUnitFullInfo;
+			players[i].playerColor.nColorIndex = 2;
+		}
 	}
 
 	NI_ASSERT( nNeutralPlayer != -1,
@@ -300,9 +332,120 @@ int CScenarioTrackerMultiplayer::GetPlayerSide( int nPlayer ) const
 	return 2;
 }
 
+void CScenarioTrackerMultiplayer::ResetObjectives()
+{
+	objectives.assign( IsCooperative() && pMission ? pMission->objectives.size() : 0, EMOS_WAITING );
+	knownObjectives.clear();
+	objectivesObjects.clear();
+}
+
+void CScenarioTrackerMultiplayer::SerializeObjectives( IBinSaver &f )
+{
+	// These states are delivered through local UI updates and must not affect lockstep checksums.
+	if ( f.IsChecksum() )
+	{
+		return;
+	}
+	if ( f.IsReading() )
+	{
+		ResetObjectives();
+	}
+	// Older saves have no objective chunks; retain the current map's WAITING defaults.
+	if ( !f.IsReading() || f.HasChunk( 29 ) )
+	{
+		f.Add( 29, &objectives );
+	}
+	f.Add( 30, &knownObjectives );
+	f.Add( 31, &objectivesObjects );
+}
+
+bool CScenarioTrackerMultiplayer::IsValidObjective( int nID ) const
+{
+	return IsCooperative() && pMission && nID >= 0 && nID < objectives.size() && nID < pMission->objectives.size() &&
+	       pMission->objectives[nID];
+}
+
+int CScenarioTrackerMultiplayer::GetKnownObjectiveCount() const
+{
+	return IsCooperative() && pMission ? knownObjectives.size() : 0;
+}
+
+int CScenarioTrackerMultiplayer::GetKnownObjectiveID( const int nIndex )
+{
+	if ( nIndex < 0 || nIndex >= GetKnownObjectiveCount() || !IsValidObjective( knownObjectives[nIndex] ) )
+	{
+		return -1;
+	}
+	return knownObjectives[nIndex];
+}
+
+int CScenarioTrackerMultiplayer::GetObjectiveCount() const
+{
+	return IsCooperative() && pMission ? objectives.size() : 0;
+}
+
 enum EMissionObjectiveState CScenarioTrackerMultiplayer::GetObjectiveState( const int nID ) const
 {
-	return EMOS_MIN;
+	return IsValidObjective( nID ) ? objectives[nID] : EMOS_MIN;
+}
+
+void CScenarioTrackerMultiplayer::SetObjectiveState( const int nID, const EMissionObjectiveState eState )
+{
+	if ( !IsValidObjective( nID ) || eState < EMOS_MIN || eState > EMOS_MAX )
+	{
+		return;
+	}
+
+	const auto it = std::find( knownObjectives.begin(), knownObjectives.end(), nID );
+	if ( eState == EMOS_WAITING )
+	{
+		if ( it != knownObjectives.end() )
+		{
+			knownObjectives.erase( it );
+		}
+	}
+	else if ( it == knownObjectives.end() )
+	{
+		knownObjectives.push_back( nID );
+	}
+	// COOP objectives describe mission progress without awarding single-player campaign XP.
+	objectives[nID] = eState;
+}
+
+bool CScenarioTrackerMultiplayer::GetObjectivePlaces( int nID, std::vector<CVec3> *pPlaces ) const
+{
+	if ( !pPlaces )
+	{
+		return false;
+	}
+	pPlaces->clear();
+	if ( !IsValidObjective( nID ) )
+	{
+		return false;
+	}
+	const auto it = objectivesObjects.find( nID );
+	return NObjectivePresentation::ResolvePlaces(
+			pMission->objectives[nID], it == objectivesObjects.end() ? nullptr : &it->second, pPlaces );
+}
+
+void CScenarioTrackerMultiplayer::SetObjectiveObjects( int nID, const std::vector<CMapObj *> &objects )
+{
+	if ( !IsValidObjective( nID ) )
+	{
+		return;
+	}
+	// An explicitly empty binding suppresses the authored static markers, as in single player.
+	std::vector<CPtr<CMapObj>> &objectiveObjects = objectivesObjects[nID];
+	objectiveObjects.resize( objects.size() );
+	for ( int i = 0; i < objects.size(); ++i )
+	{
+		objectiveObjects[i] = objects[i];
+	}
+}
+
+bool CScenarioTrackerMultiplayer::IsDynamicObjective( int nID ) const
+{
+	return IsValidObjective( nID ) && objectivesObjects.find( nID ) != objectivesObjects.end();
 }
 
 void CScenarioTrackerMultiplayer::AddPlayer( const int nPlayer )
@@ -403,7 +546,7 @@ const float CScenarioTrackerMultiplayer::GetRecycleSpeedCoeff( const int nSide )
 		return 1.0f;
 	}
 
-	if ( eType == EGT_MULTI_FLAG_CONTROL )
+	if ( IsMultiplayer() )
 	{
 		float fCoeff = 1.0f;
 
@@ -555,7 +698,8 @@ int CScenarioTrackerMultiplayer::GetReinforcementXPLevel( int nPlayer, NDb::ERei
 		return N_MAX_XP_LEVEL;
 	}
 #ifndef _FINALRELEASE
-	if ( NGlobal::GetVar( "debug_unit_levels", 0 ) != 0 )
+	// Weather eligibility and newly created units must use the same earned levels on every peer.
+	if ( !GetValidatePlayerReinforcements() && NGlobal::GetVar( "debug_unit_levels", 0 ) != 0 )
 	{
 		return N_MAX_XP_LEVEL;
 	}
@@ -858,7 +1002,8 @@ IScenarioTracker::SMultiplayerInfo *CScenarioTrackerMultiplayer::GetMultiplayerI
 
 void CScenarioTrackerMultiplayer::SetPlayerParty( const int nPlayer, const int nNewSide )
 {
-	if ( !IsMissionActive() || !IsPlayerPresent( nPlayer ) || GetPlayerSide( nPlayer ) == 2 )
+	if ( !IsMissionActive() || !IsPlayerPresent( nPlayer ) || GetPlayerSide( nPlayer ) == 2 ||
+	     IsMapControlledPlayer( nPlayer ) )
 	{
 		return;
 	}
@@ -882,7 +1027,7 @@ const NDb::SPartyDependentInfo *CScenarioTrackerMultiplayer::GetPlayerParty( con
 	           fmt::format( "PRG: Player No {} not in bounds (max {})", nPlayer, players.size() ),
 	           return 0 );
 
-	if ( GetPlayerSide( nPlayer ) == 2 ) // Neutral party is taken from map
+	if ( GetPlayerSide( nPlayer ) == 2 || IsMapControlledPlayer( nPlayer ) ) // Authored parties stay on the map.
 	{
 		CDBPtr<NDb::SMapInfo> pMapInfo;
 		if ( IsMissionActive() )
@@ -927,10 +1072,26 @@ void CScenarioTrackerMultiplayer::SetPlayerSide( const int nPlayer, const int nN
 	}
 }
 
+void CScenarioTrackerMultiplayer::SetDisableReinforcementOverride( bool bDisable )
+{
+	bDisableReinforcementOverride = bDisable;
+	// MissionStart precedes map-rule setup, so refresh any already-present players too.
+	for ( int nPlayer = 0; nPlayer < players.size(); ++nPlayer )
+	{
+		UpdateReinforcements( nPlayer );
+	}
+}
+
 void CScenarioTrackerMultiplayer::UpdateReinforcements( const int nPlayer )
 {
 	if ( !IsMissionActive() || !IsPlayerPresent( nPlayer ) || GetPlayerSide( nPlayer ) == 2 )
 	{
+		return;
+	}
+	if ( IsMapControlledPlayer( nPlayer ) || ( IsMultiplayer() && bDisableReinforcementOverride ) )
+	{
+		// Bots always retain authored recipes; either multiplayer mode may opt humans into the same policy.
+		SearchAvalableReinforcements( pMission, &players[nPlayer].reinforcementTypes, 0, nPlayer );
 		return;
 	}
 
@@ -1006,7 +1167,8 @@ void CScenarioTrackerMultiplayer::UpdateReinforcements( const int nPlayer )
 
 const NDb::SReinforcement *CScenarioTrackerMultiplayer::GetStartUnits( int nPlayer ) const
 {
-	if ( !IsMissionActive() || !IsPlayerPresent( nPlayer ) || GetPlayerSide( nPlayer ) == 2 || nTechLevel < 0 )
+	if ( !IsMissionActive() || !IsPlayerPresent( nPlayer ) || GetPlayerSide( nPlayer ) == 2 || nTechLevel < 0 ||
+	     IsMapControlledPlayer( nPlayer ) )
 	{
 		return 0;
 	}
@@ -1039,7 +1201,14 @@ void CScenarioTrackerMultiplayer::IncreaseReinforcementCallsLeft( int nPlayer, i
 		return;
 	}
 
-	players[nPlayer].nReinforcementCallsLeft += nCalls;
+	// A large authored base bonus must leave subsequent timer grants safe as well.
+	if ( GetValidatePlayerReinforcements() &&
+	     players[nPlayer].nReinforcementCallsLeft == IAIScenarioTracker::INFINITE_CALLS )
+	{
+		return;
+	}
+	const int nCapacity = ( std::numeric_limits<int>::max )() - (std::max)( players[nPlayer].nReinforcementCallsLeft, 0 );
+	players[nPlayer].nReinforcementCallsLeft += (std::min)( nCalls, nCapacity );
 	const auto message = fmt::format( "Player {} reinf qty increase", nPlayer );
 	CONSOLE_BUFFER_LOG( CONSOLE_STREAM_DEBUG_WINDOW + 1, message.c_str() );
 }

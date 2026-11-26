@@ -3,6 +3,7 @@
 #include "ArtilleryBulletStorage.h"
 #include "ArtilleryStates.h"
 #include "Commands.h"
+#include "CommonStates.h"
 #include "FeedbackSystem.h"
 #include "Formation.h"
 #include "GroupLogic.h"
@@ -64,7 +65,7 @@ bool CTankStatesFactory::CanCommandBeExecuted( CAICommand *pCommand )
 	         cmdType == ACTION_MOVE_MECH_ENTER_NOW || cmdType == ACTION_MOVE_ONBOARD_ATTACK_UNIT ||
 	         cmdType == ACTION_COMMAND_WAIT || cmdType == ACTION_COMMAND_SUPPORT_FIRE ||
 	         cmdType == ACTION_MOVE_BY_FORMATION || cmdType == ACTION_COMMAND_HOLD_SECTOR ||
-	         cmdType == ACTION_COMMAND_PATROL );
+	         cmdType == ACTION_COMMAND_PATROL || cmdType == ACTION_COMMAND_USE_SPYGLASS );
 }
 
 IUnitState *CTankStatesFactory::ProduceState( class CQueueUnit *pObj, CAICommand *pCommand )
@@ -78,6 +79,9 @@ IUnitState *CTankStatesFactory::ProduceState( class CQueueUnit *pObj, CAICommand
 
 	switch ( cmd.nCmdType )
 	{
+		case ACTION_COMMAND_USE_SPYGLASS:
+			pResult = new CMechUseSpyglassState( pUnit, cmd.vPos );
+			break;
 		case ACTION_COMMAND_WAIT:
 			pResult = CMechUnitRestState::Instance( pUnit, cmd.vPos, pUnit->GetDirection(), 0, cmd.fNumber );
 
@@ -255,15 +259,19 @@ IUnitState *CTankStatesFactory::ProduceState( class CQueueUnit *pObj, CAICommand
 
 				if ( pTarget->IsAlive() )
 				{
-					if ( pTarget->GetStats()->IsInfantry() && checked_cast<CSoldier *>( pTarget )->IsInBuilding() )
+					if ( !pUnit->IsInTankPit() && !pCommand->IsStationaryAutoAttack() && pTarget->GetStats()->IsInfantry() &&
+					     checked_cast<CSoldier *>( pTarget )->IsInBuilding() )
 					{
 						pResult = CSoldierAttackUnitInBuildingState::Instance(
 								pUnit, checked_cast<CSoldier *>( pTarget ), cmd.fNumber == 0, bSwarmAttack );
 					}
 					else
 					{
-						pResult = CMechAttackUnitState::Instance(
-								pUnit, checked_cast<CAIUnit *>( GetObjectByCmd( cmd ) ), cmd.fNumber == 0, bSwarmAttack );
+						pResult = CMechAttackUnitState::Instance( pUnit,
+						                                          checked_cast<CAIUnit *>( GetObjectByCmd( cmd ) ),
+						                                          cmd.fNumber == 0,
+						                                          bSwarmAttack,
+						                                          pCommand->IsStationaryAutoAttack() );
 					}
 				}
 			}
@@ -390,20 +398,25 @@ IUnitState *CTankStatesFactory::ProduceState( class CQueueUnit *pObj, CAICommand
 
 		break;*/
 		case ACTION_COMMAND_ART_BOMBARDMENT:
-		case ACTION_COMMAND_FIRE_ROCKETS:
 			if ( pUnit->GetFirstArtilleryGun() != 0 )
 			{
 				if ( pUnit->GetFirstArtilleryGun()->CanShootToPointWOMove( cmd.vPos, 0.0f ) )
 				{
-					// FIRE_ROCKETS is deliberately finite even for non-rocket artillery weapons.
-					const int nBurstCount = cmd.nCmdType == ACTION_COMMAND_FIRE_ROCKETS ? 1 : int( cmd.fNumber );
-					pResult = CArtilleryBombardmentState::Instance( pUnit, cmd.vPos, nBurstCount );
+					pResult = CArtilleryBombardmentState::Instance( pUnit, cmd.vPos, int( cmd.fNumber ) );
 				}
 				else
 				{
 					pUnit->SendAcknowledgement(
 							pCommand, pUnit->GetFirstArtilleryGun()->GetRejectReason(), !pCommand->IsFromAI() );
 				}
+			}
+
+			break;
+		case ACTION_COMMAND_FIRE_ROCKETS:
+			// Vehicle salvos may have several independent launchers, as on the H-39 Stuka.
+			if ( pUnit->GetFirstArtilleryGun() != 0 )
+			{
+				pResult = CArtilleryBombardmentState::InstanceForSalvo( pUnit, cmd.vPos );
 			}
 
 			break;
@@ -607,15 +620,7 @@ CMechUnitSupportFireState::CMechUnitSupportFireState( CAIUnit *_pUnit, CAIUnit *
 		// Determine search circle radius
 		fSearchRadius = pFriend->GetSightRadius();
 
-		// Apply bonus
-		const NDb::SUnitSpecialAblityDesc *pSA = pUnit->GetUnitAbilityDesc( NDb::ABILITY_SUPPORT_FIRE );
-		if ( pSA )
-		{
-			if ( pSA->pStatsBonus )
-			{
-				pUnit->ApplyStatsModifier( pSA->pStatsBonus, true );
-			}
-		}
+		pUnit->SetAbilityStatsModifier( NDb::ABILITY_SUPPORT_FIRE, true );
 	}
 }
 
@@ -693,8 +698,8 @@ void CMechUnitSupportFireState::Segment()
 					case ESFS_TURNING:
 						if ( pUnit->IsInTankPit() )
 						{
-							theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ),
-							                                 pUnit );
+							// Turning requires leaving cover even if its public ability is unavailable.
+							theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), pUnit );
 							return;
 						}
 
@@ -776,15 +781,8 @@ void CMechUnitSupportFireState::FinishCommand()
 	pGun->UnlockCurAngle();
 	pUnit->SetCommandFinished();
 
-	// Remove bonus
-	const NDb::SUnitSpecialAblityDesc *pSA = pUnit->GetUnitAbilityDesc( NDb::ABILITY_SUPPORT_FIRE );
-	if ( pSA )
-	{
-		if ( pSA->pStatsBonus )
-		{
-			pUnit->ApplyStatsModifier( pSA->pStatsBonus, false );
-		}
-	}
+	// Removing an absent source is harmless if starting support fire failed.
+	pUnit->SetAbilityStatsModifier( NDb::ABILITY_SUPPORT_FIRE, false );
 }
 
 ETryStateInterruptResult CMechUnitSupportFireState::TryInterruptState( class CAICommand *pCommand )

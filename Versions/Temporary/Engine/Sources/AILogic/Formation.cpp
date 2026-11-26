@@ -174,7 +174,7 @@ void CFormation::AddSoldier( class CSoldier *pUnit )
 	UpdateStats( pUnit, Size() - 1 );
 
 	const NDb::SUnitStatsModifier *pFormerMod = pStats->formations[GetCurrentGeometry()].pStatsModifiers;
-	pUnit->ApplyStatsModifier( pFormerMod, true );
+	pUnit->ApplyFormationStatsModifier( pFormerMod, true );
 }
 
 void CFormation::UpdateStats( class CSoldier *pUnit, const int nPos )
@@ -605,6 +605,8 @@ void CFormation::ChangePlayer( const uint8_t _cPlayer )
 				( *this )[i]->ChangePlayer( cPlayer );
 			}
 		}
+		// Hand over the complete formation once, after all its soldiers have changed owner.
+		theSupremeBeing.GiveNewUnitsToGenerals( { this }, true );
 	}
 }
 
@@ -694,33 +696,36 @@ void CFormation::PrepareToDelete()
 
 void CFormation::Disappear()
 {
-	// т.к. последний юнит формации вызовет эту функцию, то общее удаление формации выполняется только тогда
 	if ( Size() != 0 )
 	{
-		while ( Size() != 0 )
+		// Members normally remove themselves, with the last callback deleting the formation.
+		// Traverse a snapshot because already dead or stale members cannot run that callback.
+		const std::vector<CPtr<CSoldier>> members = soldiers;
+		for ( const CPtr<CSoldier> &pSoldier : members )
 		{
-			( *this )[0]->Disappear();
+			if ( IsValidObj( pSoldier ) && pSoldier->IsAlive() &&
+			     ( pSoldier->GetFormation() == this || pSoldier->GetMemFormation() == this ) )
+			{
+				pSoldier->Disappear();
+			}
 		}
+		if ( soldiers.empty() )
+		{
+			return;
+		}
+		// Retire the leftover membership without deleting a soldier owned by another formation.
+		soldiers.clear();
+		SetAlive( false );
 	}
-	else
-	{
-		PrepareToDelete();
-	}
+	PrepareToDelete();
 }
 
 void CFormation::Die( const bool fromExplosion, const float fDamage )
 {
-	// т.к. последний юнит формации вызовет эту функцию, то общее удаление формации выполняется только тогда
-	if ( Size() != 0 )
+	const bool bEmpty = Size() == 0;
+	Disappear();
+	if ( bEmpty )
 	{
-		while ( Size() != 0 )
-		{
-			( *this )[0]->Disappear();
-		}
-	}
-	else
-	{
-		PrepareToDelete();
 		theStatistics.UnitDead( this );
 	}
 }
@@ -749,7 +754,8 @@ const bool CFormation::SendAlongPath( IStaticPath *pStaticPath, const CVec2 &vSh
 
 	if ( IsInTankPit() )
 	{
-		theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ), this );
+		// Leaving existing cover is a prerequisite even when the surviving squad cannot dig in again.
+		theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), this );
 		return true;
 	}
 	else
@@ -893,7 +899,7 @@ void CFormation::DeleteSoldier( class CSoldier *pUnit )
 				soldiers.erase( it );
 				SetAlive( Size() != 0 || VirtualUnitsSize() != 0 );
 				const NDb::SUnitStatsModifier *pFormerMod = pStats->formations[GetCurrentGeometry()].pStatsModifiers;
-				pUnit->ApplyStatsModifier( pFormerMod, true );
+				pUnit->ApplyFormationStatsModifier( pFormerMod, true );
 				break;
 			}
 		}
@@ -1243,7 +1249,7 @@ void CFormation::ChangeGeometry( const int nGeometry )
 		const NDb::SUnitStatsModifier *pFormerMod = pStats->formations[GetCurrentGeometry()].pStatsModifiers;
 		for ( int i = 0; i < Size(); ++i )
 		{
-			( *this )[i]->ApplyStatsModifier( pFormerMod, false );
+			( *this )[i]->ApplyFormationStatsModifier( pFormerMod, false );
 		}
 	}
 	pGroupSmoothPath->ChangeGeometry( nGeometry );
@@ -1258,7 +1264,7 @@ void CFormation::ChangeGeometry( const int nGeometry )
 		const NDb::SUnitStatsModifier *pFormerMod = pStats->formations[GetCurrentGeometry()].pStatsModifiers;
 		for ( int i = 0; i < Size(); ++i )
 		{
-			( *this )[i]->ApplyStatsModifier( pFormerMod, true );
+			( *this )[i]->ApplyFormationStatsModifier( pFormerMod, true );
 		}
 	}
 }

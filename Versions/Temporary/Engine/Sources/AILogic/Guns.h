@@ -3,6 +3,8 @@
 #include "LinkObject.h"
 #include "Stats_B2_M1/RPGStats.h"
 
+#include "AILogic_export.h"
+
 #include <cstdint>
 
 namespace NDb
@@ -28,6 +30,8 @@ public:
 	NTimer::STime lastShoot = {};
 	int nGun = {};
 	int nPlatform = {};
+	// Remember which shell supplied the cooldown; alternate shells share lastShoot.
+	int nLastShellType = 0;
 
 	ZEND int operator&( IBinSaver &f ) override
 	{
@@ -36,6 +40,7 @@ public:
 		f.Add( 4, &lastShoot );
 		f.Add( 5, &nGun );
 		f.Add( 6, &nPlatform );
+		f.Add( 7, &nLastShellType );
 		return 0;
 	}
 
@@ -207,6 +212,7 @@ private:
 	void OnAimState();
 
 	bool CanShotBecauseOfObstacles( const CVec2 &point, const float fZ );
+	void NotifyInterruptedBurst();
 	void ToRestStateWOParallel();
 
 protected:
@@ -281,7 +287,7 @@ public:
 	virtual void StartPointBurst( const CVec3 &target, bool bReAim );
 	virtual void StartPointBurst( const CVec2 &target, bool bReAim, bool bStartParallelGuns = true );
 	virtual void StartEnemyBurst( class CAIUnit *pEnemy, bool bReAim );
-	void Segment();
+	AILOGIC_EXPORT void Segment();
 	void SetAntiAviationTarget( class CAIUnit *pTarget );
 
 	bool IsWaitForReload() const
@@ -300,6 +306,13 @@ public:
 	bool IsBursting() const
 	{
 		return shootState == WAIT_FOR_ACTION_POINT || shootState == EST_SHOOTING;
+	}
+
+	bool IsBurstInProgress() const
+	{
+		// The intervals within a barrage are not the reload cooldown shown in the HUD.
+		return pWeapon && pWeapon->nAmmoPerBurst > 1 && shootState == EST_SHOOTING && nShotsLast > 0 && pCommonGunInfo &&
+		       pCommonGunInfo->nAmmo > 0;
 	}
 
 	virtual const SBaseGunRPGStats &GetGun() const;

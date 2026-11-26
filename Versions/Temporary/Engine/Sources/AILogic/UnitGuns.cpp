@@ -252,7 +252,7 @@ CBasicGun *CUnitGuns::ChooseGunForStatObj( CAIUnit *pOwner, CStaticObject *pObj,
 				// выстрелов, чтобы убить
 				const float fShotsToKill = pObj->GetHitPoints() / pGun->GetDamage();
 				// очередей
-				const int nBursts = ceil( fShotsToKill / pWStats->nAmmoPerBurst );
+				const int nBursts = std::ceil( fShotsToKill / pWStats->nAmmoPerBurst );
 
 				// кол-во очередей * ( время прицеливания + ( кол-во выстрелов - 1 ) * время между выстрелами )
 				time += nBursts * ( pWStats->nAimingTime + ( pWStats->nAmmoPerBurst - 1 ) * pGun->GetFireRate() );
@@ -316,6 +316,33 @@ int CUnitGuns::GetNAmmo( const int nCommonGun ) const
 	NI_ASSERT( nCommonGun < nCommonGuns,
 	           fmt::format( "Wrong number of gun ({}), total number of guns ({})", nCommonGun, nCommonGuns ) );
 	return commonGunsInfo[nCommonGun]->nAmmo;
+}
+
+SWeaponReloadInfo CUnitGuns::GetReloadInfo( int nCommonGun ) const
+{
+	SWeaponReloadInfo info;
+	if ( nCommonGun < 0 || nCommonGun >= commonGunsInfo.size() || !commonGunsInfo[nCommonGun] ||
+	     nCommonGun + 1 >= gunsBegins.size() )
+	{
+		return info;
+	}
+	const SCommonGunInfo *pCommon = commonGunsInfo[nCommonGun];
+	const int nBegin = gunsBegins[nCommonGun];
+	const int nEnd = gunsBegins[nCommonGun + 1];
+	if ( pCommon->lastShoot == 0 || nBegin < 0 || nBegin >= nEnd || nEnd > guns.size() )
+	{
+		return info;
+	}
+	const int nShell =
+			pCommon->nLastShellType >= 0 && pCommon->nLastShellType < nEnd - nBegin ? pCommon->nLastShellType : 0;
+	const CBasicGun *pGun = guns[nBegin + nShell];
+	if ( pGun && !pGun->IsBurstInProgress() )
+	{
+		// Read the existing randomized, modified cooldown without rolling RNG or adding aiming time.
+		info.nStartTime = pCommon->lastShoot;
+		info.fDuration = pGun->GetRelaxTime();
+	}
+	return info;
 }
 
 // nAmmo со знаком
@@ -437,20 +464,23 @@ void CMechUnitGuns::Init( CCommonUnit *pCommonUnit )
 
 	nFirstArtGun = ( i < GetNGuns() ) ? i : -1;
 
-	for ( int i = 1; i < GetNGuns(); ++i )
+	for ( int nGun = 1; nGun < GetNGuns(); ++nGun )
 	{
-		if ( GetGun( i )->GetGun().nPriority == 0 )
+		if ( GetGun( nGun )->GetGun().nPriority == 0 )
 		{
+			// Match the estimator's grouping: different weapons must aim and fire independently.
 			int j = 0;
-			while ( j < i && ( GetGun( j )->GetGun().nPriority != 0 || GetGun( j )->IsCommonEqual( GetGun( i ) ) ) )
+			while ( j < nGun && ( GetGun( j )->GetGun().nPriority != 0 || GetGun( j )->IsCommonEqual( GetGun( nGun ) ) ||
+			                      GetGun( j )->GetWeapon() != GetGun( nGun )->GetWeapon() ||
+			                      GetGun( j )->GetShellType() != GetGun( nGun )->GetShellType() ) )
 			{
 				++j;
 			}
 
-			if ( j < i )
+			if ( j < nGun )
 			{
-				GetGun( j )->AddParallelGun( GetGun( i ) );
-				GetGun( i )->SetToParallelGun();
+				GetGun( j )->AddParallelGun( GetGun( nGun ) );
+				GetGun( nGun )->SetToParallelGun();
 			}
 		}
 	}

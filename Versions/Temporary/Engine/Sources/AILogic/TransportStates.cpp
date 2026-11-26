@@ -8,6 +8,7 @@
 #include "Commands.h"
 #include "Common_RTS_AI/PathFinder.h"
 #include "Common_RTS_AI/StaticMapHeights.h"
+#include "CommonStates.h"
 #include "DebugTools/DebugInfoManager.h"
 #include "FeedbackSystem.h"
 #include "Formation.h"
@@ -83,8 +84,9 @@ bool CTransportStatesFactory::CanCommandBeExecuted( CAICommand *pCommand )
 	return ( cmdType == ACTION_COMMAND_DIE || cmdType == ACTION_COMMAND_MOVE_TO || cmdType == ACTION_COMMAND_REVERSE_TO ||
 	         cmdType == ACTION_COMMAND_WAIT_FOR_UNITS || cmdType == ACTION_COMMAND_ROTATE_TO ||
 	         cmdType == ACTION_MOVE_BY_DIR || cmdType == ACTION_COMMAND_UNLOAD || cmdType == ACTION_COMMAND_GUARD ||
-	         cmdType == ACTION_COMMAND_DISAPPEAR || cmdType == ACTION_COMMAND_RESUPPLY_HR ||
-	         cmdType == ACTION_COMMAND_RESUPPLY || cmdType == ACTION_COMMAND_REPAIR || cmdType == ACTION_MOVE_LOAD_RU ||
+	         cmdType == ACTION_COMMAND_DISAPPEAR || cmdType == ACTION_MOVE_LEAVE_SELF_ENTRENCH ||
+	         cmdType == ACTION_COMMAND_RESUPPLY_HR || cmdType == ACTION_COMMAND_RESUPPLY ||
+	         cmdType == ACTION_COMMAND_REPAIR || cmdType == ACTION_MOVE_LOAD_RU ||
 	         cmdType == ACTION_COMMAND_TAKE_ARTILLERY || cmdType == ACTION_COMMAND_DEPLOY_ARTILLERY ||
 	         cmdType == ACTION_COMMAND_FOLLOW || cmdType == ACTION_COMMAND_FOLLOW_NOW ||
 	         cmdType == ACTION_COMMAND_ENTRENCH_SELF || cmdType == ACTION_COMMAND_ENTRENCH_BEGIN ||
@@ -100,7 +102,8 @@ bool CTransportStatesFactory::CanCommandBeExecuted( CAICommand *pCommand )
 	         cmdType == ACTION_COMMAND_UNLOAD_NOW || cmdType == ACTION_COMMAND_MECH_ENTER ||
 	         cmdType == ACTION_MOVE_MECH_ENTER_NOW || cmdType == ACTION_MOVE_ONBOARD_ATTACK_UNIT ||
 	         cmdType == ACTION_COMMAND_HOLD_SECTOR || cmdType == ACTION_COMMAND_USE_FLAMETHROWER ||
-	         cmdType == ACTION_COMMAND_PATROL || cmdType == ACTION_MOVE_BY_FORMATION );
+	         cmdType == ACTION_COMMAND_PATROL || cmdType == ACTION_MOVE_BY_FORMATION ||
+	         cmdType == ACTION_COMMAND_USE_SPYGLASS );
 }
 
 IUnitState *CTransportStatesFactory::ProduceState( class CQueueUnit *pObj, class CAICommand *pCommand )
@@ -115,6 +118,14 @@ IUnitState *CTransportStatesFactory::ProduceState( class CQueueUnit *pObj, class
 
 	switch ( cmd.nCmdType )
 	{
+		case ACTION_MOVE_LEAVE_SELF_ENTRENCH:
+			// Internal movement prerequisites must remain available without the public ability.
+			pUnit->ResetHoldSector();
+			pResult = CTankPitLeaveState::Instance( pUnit );
+			break;
+		case ACTION_COMMAND_USE_SPYGLASS:
+			pResult = new CMechUseSpyglassState( pUnit, cmd.vPos );
+			break;
 		case ACTION_COMMAND_MECH_ENTER:
 		case ACTION_MOVE_MECH_ENTER_NOW:
 		{
@@ -464,7 +475,7 @@ IUnitState *CTransportStatesFactory::ProduceState( class CQueueUnit *pObj, class
 					else
 					{
 						pResult = CMechAttackUnitState::Instance(
-								pUnit, dynamic_cast<CAIUnit *>( GetObjectByCmd( cmd ) ), cmd.fNumber == 0, bSwarmAttack );
+								pUnit, pTarget, cmd.fNumber == 0, bSwarmAttack, pCommand->IsStationaryAutoAttack() );
 					}
 				}
 			}
@@ -743,12 +754,23 @@ void CTransportLandState::Segment()
 					// find a formation to land
 					for ( int i = 0; i < nPassangers && pFormation == 0; ++i )
 					{
-						CFormation *pTmp = pTransport->GetPassenger( i )->GetFormation();
+						CSoldier *pPassenger = pTransport->GetPassenger( i );
+						if ( !IsValidObj( pPassenger ) || !pPassenger->IsAlive() )
+						{
+							continue;
+						}
+						CFormation *pTmp = pPassenger->GetFormation();
 						if ( pTmp != pGunCrew )
 						{
 							pFormation = pTmp;
 						}
 					}
+				}
+
+				// A stale manifest or changed gun crew can leave no formation to unload.
+				if ( !IsValidObj( pFormation ) )
+				{
+					break;
 				}
 
 				// check if still can unload
@@ -763,10 +785,16 @@ void CTransportLandState::Segment()
 					for ( int i = 0; i < nFormSize; ++i )
 					{
 						CSoldier *pSoldier = ( *pFormation )[i];
-						if ( pSoldier->IsInTransport() )
+						if ( IsValidObj( pSoldier ) && pSoldier->IsAlive() && pSoldier->IsInTransport() &&
+						     pSoldier->GetTransportUnit() == pTransport )
 						{
 							LandPassenger( pSoldier, vGoToPoint );
 						}
+					}
+					// Only retry when unloading consumed passengers; otherwise this state cannot make progress.
+					if ( pTransport->GetNPassengers() >= nPassangers )
+					{
+						break;
 					}
 					pFormation->SetCenter( vGoToPoint, true );
 
@@ -1032,15 +1060,18 @@ void CTransportHookArtilleryState::Segment()
 					const float dist2 = fabs( pArtillery->GetCenterPlain() - pArtillery->GetHookPoint() ) +
 					                    fabs( pTransport->GetCenterPlain() - pTransport->GetHookPoint() );
 					const float dist1 = fabs( pArtillery->GetCenterPlain() - pTransport->GetCenterPlain() );
-					const float diff = fabs( dist2 - dist1 );
 
-					if ( !pArtillery->IsInTankPit() && diff < SConsts::GUN_CREW_TELEPORT_RADIUS )
+					// Stop even if a movement step skipped the narrow hookup distance band.
+					// A nearby idle truck must also wait for the gun to pack and turn toward it:
+					// approaching the gun's current towing point first can cross it or the map border.
+					if ( !pArtillery->IsInTankPit() && ( dist1 <= dist2 + SConsts::GUN_CREW_TELEPORT_RADIUS ||
+					                                     ( pTransport->IsIdle() && dist1 < dist2 + SConsts::TILE_SIZE * 3 ) ) )
 					{
 						pTransport->RestoreSmoothPath();
 						pTransport->Stop();
 						eState = TTGS_START_UNINSTALL;
 					}
-					else if ( pTransport->IsIdle() && ( pArtillery->IsInTankPit() || diff < SConsts::TILE_SIZE * 3 ) )
+					else if ( pTransport->IsIdle() && pArtillery->IsInTankPit() )
 					{
 						eState = TTGS_START_APPROACH_BY_CHEAT_PATH;
 					}
@@ -1099,8 +1130,10 @@ void CTransportHookArtilleryState::Segment()
 			}
 			break;
 			case TTGS_APPROACH_BY_CHEAT_PATH:
-				// Use the final hookup tolerance: the crew radius can stop this path too early forever.
-				if ( fabs( pTransport->GetHookPoint() - pArtillery->GetHookPoint() ) <= SConsts::TILE_SIZE )
+				// Nearby hooks while turning do not imply the final position and facing.
+				// Stopping early can trap overlapping units in a turn/retry loop without moving.
+				if ( pTransport->GetSmoothPath()->IsFinished() &&
+				     fabs( pTransport->GetHookPoint() - pArtillery->GetHookPoint() ) <= SConsts::TILE_SIZE )
 				{
 					pTransport->RestoreSmoothPath();
 					///eState = TTGS_APPROACHING;
@@ -1455,11 +1488,11 @@ void CTransportUnhookArtilleryState::Segment()
 			break;
 		case TUAS_START_UNHOOK:
 		{
-			CArtillery *pArt = pTransport->GetTowedArtillery();
+			CArtillery *pTowedArt = pTransport->GetTowedArtillery();
 
 			//отпустить пушку
 			pTransport->SetTowedArtillery( 0 );
-			pArt->GetState()->TryInterruptState( 0 );
+			pTowedArt->GetState()->TryInterruptState( 0 );
 
 			if ( !pTransport->HasTowedArtilleryCrew() )
 			{
@@ -1490,10 +1523,10 @@ void CTransportUnhookArtilleryState::Segment()
 				pCrew->SetCenter( point3D );
 
 				// пусть пушку могут теперь селектить
-				pArt->SetCrew( pCrew );
+				pTowedArt->SetCrew( pCrew );
 
 				// дать команду пушке инталлироваться
-				theGroupLogic.UnitCommand( SAIUnitCmd( ACTION_COMMAND_INSTALL ), pArt, false );
+				theGroupLogic.UnitCommand( SAIUnitCmd( ACTION_COMMAND_INSTALL ), pTowedArt, false );
 
 				// все , можем уезжать, справятся без нас
 				pTransport->SetCommandFinished();

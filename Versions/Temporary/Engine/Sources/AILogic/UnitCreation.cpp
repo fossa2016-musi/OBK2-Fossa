@@ -111,7 +111,7 @@ void CHeavyPlaneCreation::CalcPositions( const int nMax,
 					4
 	*/
 	NI_ASSERT( nMax, "рассчеты делаются для положительного числа только" );
-	int nSize = sqrt( float( nMax - 1.0f ) ) + 1;
+	int nSize = std::sqrt( float( nMax - 1.0f ) ) + 1;
 	positions->clear();
 
 	int iLimit = nSize;
@@ -141,13 +141,13 @@ void CHeavyPlaneCreation::CalcPositions( const int nMax,
 			// не центровые - по 2 раза
 			if ( iLimit != nSize )
 			{
-				CVec2 res( CVec2( vStartOffset.x, -vStartOffset.y ) + CVec2( -resize * i * box.y, 0 ) );
+				CVec2 resMirrored( CVec2( vStartOffset.x, -vStartOffset.y ) + CVec2( -resize * i * box.y, 0 ) );
 				if ( bRandom )
 				{
-					res.x -= box.y * NRandom::Random( 0.0f, SConsts::PLANES_START_RANDOM );
+					resMirrored.x -= box.y * NRandom::Random( 0.0f, SConsts::PLANES_START_RANDOM );
 					RecordRandomCall();
 				}
-				positions->push_back( res /*^ direction*/ );
+				positions->push_back( resMirrored /*^ direction*/ );
 				if ( positions->size() == nMax )
 				{
 					return;
@@ -173,7 +173,7 @@ GetRandomTankPit( const STankPitInfo &info, const class CVec2 &vSize, const bool
 	{
 		const SMechUnitRPGStats *pStats = ( *pPits )[i];
 		const float fResize = vSize.y / pStats->vAABBHalfSize.y;
-		const float fCurDiff = fabs( fResize - 1 );
+		const float fCurDiff = std::fabs( fResize - 1 );
 		if ( -1 == nBestIndex || fDiff > fCurDiff )
 		{
 			*pfResize = fResize;
@@ -584,13 +584,13 @@ int CUnitCreation::AddNewUnit( const int nUniqueID,
 	// Apply nighttime modifier at night
 	if ( pCurrentMap->eDayTime == NDb::DAY_NIGHT )
 	{
-		pUnit->ApplyStatsModifier( pConsts->common.pNightStatModifier, true );
+		pUnit->SetStatsModifier( NStatsModifierSource::Night, pConsts->common.pNightStatModifier );
 	}
 
 	// Apply weather modifier, if weather is active
 	if ( theWeather.IsActive() )
 	{
-		pUnit->ApplyStatsModifier( pConsts->common.pBadWeatherStatModifier, true );
+		pUnit->SetStatsModifier( NStatsModifierSource::Weather, pConsts->common.pBadWeatherStatModifier );
 	}
 
 	if ( GetScenarioTracker() )
@@ -617,27 +617,28 @@ int CUnitCreation::AddNewUnit( const int nUniqueID,
 
 			if ( pLevels->levels[nXPLevel].pStatsBonus )
 			{
-				pUnit->ApplyStatsModifier( pLevels->levels[nXPLevel].pStatsBonus, true );
+				pUnit->SetStatsModifier( NStatsModifierSource::Experience, pLevels->levels[nXPLevel].pStatsBonus );
 				break;
 			}
 		}
 
 		// Apply leader XP level modifier
-		pUnit->ApplyStatsModifier( pScenarioTracker->GetLeaderModifier( player, pUnit->GetReinforcementType() ), true );
+		pUnit->SetStatsModifier( NStatsModifierSource::Leader,
+		                         pScenarioTracker->GetLeaderModifier( player, pUnit->GetReinforcementType() ) );
 
 		// Apply difficulty modifier
 		switch ( theDipl.GetNParty( player ) )
 		{
 			case 0:
-				pUnit->ApplyStatsModifier( pScenarioTracker->GetPlayerDifficultyModifier(), true );
-				pUnit->ApplyStatsModifier( pScenarioTracker->GetPlayerChapterModifier( eType ), true );
+				pUnit->SetStatsModifier( NStatsModifierSource::Difficulty, pScenarioTracker->GetPlayerDifficultyModifier() );
+				pUnit->SetStatsModifier( NStatsModifierSource::Chapter, pScenarioTracker->GetPlayerChapterModifier( eType ) );
 				break;
 			case 1:
-				pUnit->ApplyStatsModifier( pScenarioTracker->GetEnemyDifficultyModifier(), true );
+				pUnit->SetStatsModifier( NStatsModifierSource::Difficulty, pScenarioTracker->GetEnemyDifficultyModifier() );
 				break;
 		}
 	}
-	pUnit->ApplyStatsModifier( theBalanceTest.GetModifier( player ), true );
+	pUnit->SetStatsModifier( NStatsModifierSource::BalanceTest, theBalanceTest.GetModifier( player ) );
 	CAIUnit::CheckCmdsSize( pUnit->GetUniqueId() );
 
 	if ( bSendToWorld )
@@ -945,7 +946,8 @@ CExistingObject *CUnitCreation::CreatePlayerFlag( int nPlayer, CStaticObject *pS
 		return 0;
 	}
 	IAIScenarioTracker *pScenarioTracker = GetScenarioTracker();
-	if ( pScenarioTracker && pScenarioTracker->GetGameType() == IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+	// COOP bases use the same party flags as CLASSIC bases.
+	if ( pScenarioTracker && pScenarioTracker->IsMultiplayer() )
 	{
 		CDBPtr<NDb::SObjectBaseRPGStats> pFlag = pScenarioTracker->GetKeyBuildingFlagObject( nPlayer );
 
@@ -1019,5 +1021,6 @@ void CUnitCreation::ApplyWeatherModifier( const bool bForward )
 		}
 	}
 
-	units.ApplyModifierToAll( pConsts->common.pBadWeatherStatModifier, bForward );
+	units.SetModifierToAll( NStatsModifierSource::Weather,
+	                        bForward ? pConsts->common.pBadWeatherStatModifier.GetPtr() : nullptr );
 }

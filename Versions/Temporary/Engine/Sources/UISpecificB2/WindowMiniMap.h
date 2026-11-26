@@ -2,6 +2,7 @@
 
 #include "3Dmotor/GfxBuffers.h"
 #include "Misc/BitData.h"
+#include "Misc/DetMath.h"
 #include "System/Dg.h"
 #include "UI/Window.h"
 #include "UISpecificB2.h"
@@ -119,8 +120,8 @@ class CWindowMiniMap : public CWindow, public IMiniMap
 			vSize = _vSize;
 			vCenter = _vCenter;
 
-			fSin = sin( fAngle );
-			fCos = cos( fAngle );
+			fSin = NDetMath::Sin( fAngle );
+			fCos = NDetMath::Cos( fAngle );
 		}
 
 		CVec2 Transform( const CVec2 &_vPos ) const
@@ -184,8 +185,6 @@ protected:
 	CVec2 vRotableSize;
 	STransform rotableTransform;
 	CArray2D<uint8_t> warFog;
-	//CVec2 vPrevRotableDir;
-	const CArray2D<uint8_t> *pWarFog;
 
 	float fAdditionalScale;
 	float fPrevRotableAngle;
@@ -235,7 +234,7 @@ protected:
 	//}
 public:
 	CWindowMiniMap();
-	void LoadMap( const int nWidth, const int nHeight, const int nWarFogLevel ) override;
+	void LoadMap( const int nWidth, const int nHeight, const int nWarFogLevel, bool bLiveMultiplayer ) override;
 	void SetLoadingMapParams( int nWidth, int nHeight ) override;
 	CVec2 GetAIToScreen( const CVec2 &vPos ) const override;
 

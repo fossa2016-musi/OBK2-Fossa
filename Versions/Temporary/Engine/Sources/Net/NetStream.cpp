@@ -11,7 +11,8 @@ namespace NNet
 // CStreamTracker
 /////////////////////////////////////////////////////////////////////////////////////
 CStreamTracker::CStreamTracker()
-	: nChannelOutputOffset( 0 )
+	: nOutListOffset( 0 )
+	, nChannelOutputOffset( 0 )
 	, nChannelInputOffset( 0 )
 {
 }
@@ -22,21 +23,38 @@ bool CStreamTracker::IsBefore( CHANNEL_DATA_OFFSET border, CHANNEL_DATA_OFFSET t
 	return ( (CHANNEL_DATA_OFFSET)( test - border ) ) > 0x80000000;
 }
 
+void CStreamTracker::SChannelBlock::Write( CBitStream &bits ) const
+{
+	// Both original and redundant blocks carry only the offset, length and payload.
+	bits.Write( nOffset );
+	bits.Write( nLength );
+	bits.Write( cData, nLength );
+}
+
 /////////////////////////////////////////////////////////////////////////////////////
 void CStreamTracker::WriteMsg( PACKET_ID nPkt, CBitStream *pBits, int nSizeLimit )
 {
+	// Packet IDs wrap. A mapping left by an expired or immediately failed send
+	// belongs to the old transmission, even when this new packet carries no data.
+	// Retire it before an ACK for the reused ID can commit an unrelated block.
+	transmissions.erase( nPkt );
 	//	cout << "CHANNEL stats " << channelOutFlyList.size() << " " << channelOutList.size();
-	//	cout << " " << channelInList.size() << " " << reassign.size() << endl;
 	ASSERT( nSizeLimit <= N_MAX_PACKET_SIZE );
 	if ( channelOutList.empty() )
 	{
 		if ( channelOutBuf.GetSize() < N_MAX_PACKET_SIZE )
 		{
-			while ( !outList.empty() && channelOutBuf.GetBufSize() >= outList.front().GetSize() )
+			while ( !outList.empty() && channelOutBuf.GetBufSize() > 0 )
 			{
 				CMemoryStream &m = outList.front();
-				channelOutBuf.Write( m.GetBuffer(), m.GetSize() );
-				outList.pop_front();
+				// Frames may exceed the ring. Preserve their order while copying only
+				// the next available portion, instead of waiting for impossible space.
+				nOutListOffset += channelOutBuf.Write( m.GetBuffer() + nOutListOffset, m.GetSize() - nOutListOffset );
+				if ( nOutListOffset == m.GetSize() )
+				{
+					outList.pop_front();
+					nOutListOffset = 0;
+				}
 			}
 		}
 		if ( channelOutBuf.GetSize() == 0 )
@@ -47,7 +65,7 @@ void CStreamTracker::WriteMsg( PACKET_ID nPkt, CBitStream *pBits, int nSizeLimit
 			SChannelBlock block;
 			block.nOffset = nChannelOutputOffset;
 			block.nLength = 0;
-			pBits->Write( &block, block.GetSendSize() );
+			block.Write( *pBits );
 			return;
 		}
 		else
@@ -84,23 +102,68 @@ void CStreamTracker::WriteMsg( PACKET_ID nPkt, CBitStream *pBits, int nSizeLimit
 		cout << "reassign out pkt" << ibest->nPkt << " into " << nPkt << endl;
 		cout << "send reassigned block offs=" << (unsigned)ibest->nOffset << " size=" << (unsigned)ibest->nLength << endl;
 #endif
-		PACKET_ID oldPkt = ibest->nPkt;
 		channelOutFlyList.splice( channelOutFlyList.end(), channelOutList, ibest );
-		reassign[oldPkt] = nPkt;
 	}
 	// send channel data
 	SChannelBlock &block = channelOutFlyList.back();
-	ASSERT( block.GetSendSize() <= nSizeLimit );
+	ASSERT( SChannelBlock::GetHeaderSize() + block.nLength <= nSizeLimit );
 	block.nPkt = nPkt;
-	pBits->Write( &block, block.GetSendSize() );
+	transmissions[nPkt].push_back( block.nOffset );
+	block.Write( *pBits );
 }
 
 /////////////////////////////////////////////////////////////////////////////////////
+bool CStreamTracker::HasRedundantData() const
+{
+	for ( const auto &block : channelOutFlyList )
+	{
+		if ( !block.bRepeated )
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+int CStreamTracker::WriteBundle( PACKET_ID nPkt, CBitStream *pBits, bool bAllowExtraBlock )
+{
+	const bool primary = HasOutData();
+	auto extra = channelOutFlyList.end();
+	if ( !primary || bAllowExtraBlock )
+	{
+		for ( auto it = channelOutFlyList.begin(); it != channelOutFlyList.end(); ++it )
+		{
+			if ( !it->bRepeated && ( extra == channelOutFlyList.end() || IsBefore( extra->nOffset, it->nOffset ) ) )
+			{
+				extra = it;
+			}
+		}
+	}
+	const unsigned char count = ( primary ? 1 : 0 ) + ( extra != channelOutFlyList.end() ? 1 : 0 );
+	pBits->Write( count );
+	transmissions.erase( nPkt );
+	if ( primary )
+	{
+		WriteMsg( nPkt, pBits, N_MAX_STREAM_BLOCK_SIZE + SChannelBlock::GetHeaderSize() );
+	}
+	if ( extra != channelOutFlyList.end() )
+	{
+		// One proactive copy per block, sent in a different paced datagram.
+		// Ordinary retransmission remains available if both copies are lost.
+		extra->bRepeated = true;
+		extra->nPkt = nPkt;
+		transmissions[nPkt].push_back( extra->nOffset );
+		extra->Write( *pBits );
+	}
+	return count;
+}
+
 void CStreamTracker::ReadMsg( CBitStream &bits )
 {
 	// receive channel data
 	SChannelBlock block;
-	bits.Read( &block, block.GetHeaderSize() );
+	bits.Read( block.nOffset );
+	bits.Read( block.nLength );
 	bits.Read( block.cData, block.nLength );
 
 #ifdef LOG
@@ -179,8 +242,8 @@ void CStreamTracker::Rollback( const std::vector<PACKET_ID> &pkts )
 #ifdef LOG
 				cout << "ROLLBACK pkt" << nPkt << endl;
 #endif
-				channelOutList.splice( channelOutList.end(), channelOutFlyList, i );
-				break;
+				auto lost = i++;
+				channelOutList.splice( channelOutList.end(), channelOutFlyList, lost );
 			}
 			else
 			{
@@ -193,68 +256,40 @@ void CStreamTracker::Rollback( const std::vector<PACKET_ID> &pkts )
 /////////////////////////////////////////////////////////////////////////////////////
 void CStreamTracker::Erase( const std::vector<PACKET_ID> &pkts )
 {
-	for ( int i = 0; i < pkts.size(); ++i )
+	for ( PACKET_ID id : pkts )
 	{
-		PACKET_ID nPkt = pkts[i];
-		std::unordered_map<PACKET_ID, PACKET_ID>::iterator k = reassign.find( nPkt );
-		if ( k != reassign.end() )
-		{
-			reassign.erase( k );
-		}
+		transmissions.erase( id );
 	}
 }
 
-/////////////////////////////////////////////////////////////////////////////////////
 void CStreamTracker::Commit( const std::vector<PACKET_ID> &pkts )
 {
-	for ( int i = 0; i < pkts.size(); ++i )
+	for ( PACKET_ID id : pkts )
 	{
-		PACKET_ID nPkt = pkts[i];
-		for ( ;; )
+		const auto sent = transmissions.find( id );
+		if ( sent == transmissions.end() )
 		{
-			std::unordered_map<PACKET_ID, PACKET_ID>::iterator k = reassign.find( nPkt );
-			if ( k == reassign.end() )
-			{
-				break;
-			}
-#ifdef LOG
-			cout << "commit pkt" << nPkt << " translated to commit pkt " << k->second << endl;
-#endif
-			nPkt = k->second;
-			reassign.erase( k );
+			continue;
 		}
-		SChannelBlockList::iterator k;
-		bool isFound = false;
-		for ( k = channelOutFlyList.begin(); k != channelOutFlyList.end(); )
+		for ( CHANNEL_DATA_OFFSET offset : sent->second )
 		{
-			if ( k->nPkt == nPkt )
+			for ( auto *blocks : { &channelOutFlyList, &channelOutList } )
 			{
-#ifdef LOG
-				cout << "commit pkt" << nPkt << endl;
-#endif
-				channelOutFlyList.erase( k );
-				isFound = true;
-				break;
-			}
-			++k;
-		}
-		if ( !isFound )
-		{
-			for ( k = channelOutList.begin(); k != channelOutList.end(); )
-			{
-				if ( k->nPkt == nPkt )
+				for ( auto it = blocks->begin(); it != blocks->end(); )
 				{
-#ifdef LOG
-					cout << "commit pkt" << nPkt << " from rolled set" << endl;
-#endif
-					channelOutList.erase( k );
-					break;
+					if ( it->nOffset == offset )
+					{
+						it = blocks->erase( it );
+					}
+					else
+					{
+						++it;
+					}
 				}
-				++k;
 			}
 		}
+		transmissions.erase( sent );
 	}
 }
 
-/////////////////////////////////////////////////////////////////////////////////////
 } // namespace NNet

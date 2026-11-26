@@ -85,7 +85,14 @@ void CSinglePlayerTransceiver::DoSegments()
 	// segment calling through segment timer
 	IGameTimer *pTimer = Singleton<IGameTimer>();
 
-	if ( NGlobal::GetVar( "AI_SLOWDOWN", 0 ) == 1 )
+	// Let unattended replay checks use the normal speed controls without console input.
+	// Only the wall-clock pacing changes; every recorded simulation segment still runs.
+	const int nVerifySpeed = NGlobal::GetVar( "replay_verify_speed", -1 );
+	if ( NGlobal::GetVar( "Replay.ExitWhenFinished", 0 ) != 0 && nVerifySpeed >= 0 )
+	{
+		pTimer->SetSpeed( nVerifySpeed );
+	}
+	else if ( NGlobal::GetVar( "AI_SLOWDOWN", 0 ) == 1 )
 	{
 		const int nCurrentGameSpeed = pTimer->GetSpeed();
 		const int nUserSpeedDelta = nCurrentGameSpeed - nAdjustedGameSpeed;
@@ -131,16 +138,30 @@ void CSinglePlayerTransceiver::DoSegments()
 		pAI->NetGameStarted();
 	}
 
-	while ( pTimer->NextSegment() )
+	while ( pTimer->CanStartNextSegment() )
 	{
-		if ( !pAI->IsSuspended() )
+		if ( pAI->IsSuspended() )
 		{
-			bCommandsFromHistory = true;
-			pCmdsHistory->ExecuteSegmentCommands( nCommonSegment, this );
-			bCommandsFromHistory = false;
-			pAI->Segment();
-			++nCommonSegment;
+			pTimer->NextSegment();
+			continue;
 		}
+
+		// Match multiplayer: commands see the completed tick's time. Advancing first
+		// lets UnitCommand move curTime ahead for subsequent commands in this tick.
+		bCommandsFromHistory = true;
+		pCmdsHistory->ExecuteSegmentCommands( nCommonSegment, this );
+		bCommandsFromHistory = false;
+		const IScenarioTracker *pTracker = Singleton<IScenarioTracker>();
+		if ( pTracker && pTracker->IsCooperative() && pCmdsHistory->IsPlaybackFinished() )
+		{
+			// Stop at the recorded exclusive boundary, not on an early script result.
+			// An init-time result still gets its recorded tick; a divergence must reach
+			// verification failure rather than stall forever before the final boundary.
+			return;
+		}
+		pTimer->NextSegment();
+		pAI->Segment();
+		++nCommonSegment;
 	}
 }
 

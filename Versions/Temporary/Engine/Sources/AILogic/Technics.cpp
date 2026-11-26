@@ -321,7 +321,7 @@ void CMilitaryCar::AddPassenger( CSoldier *pUnit )
 
 	pass.push_back( pUnit );
 	updater.AddUpdate( 0, ACTION_NOTIFY_ENTRANCE_STATE, pUnit, -1 );
-	pUnit->ApplyStatsModifier( pStats->pInnerUnitBonus, true );
+	pUnit->SetStatsModifier( NStatsModifierSource::Transport, pStats->pInnerUnitBonus );
 }
 
 void CMilitaryCar::PrepareToDelete()
@@ -329,7 +329,18 @@ void CMilitaryCar::PrepareToDelete()
 	// всех сидящих внутри - убить.
 	while ( GetNPassengers() )
 	{
-		GetPassenger( 0 )->Die( false, 0 );
+		CPtr<CSoldier> pPassenger = pass.front();
+		if ( IsValidObj( pPassenger ) && pPassenger->IsAlive() && pPassenger->IsInTransport() &&
+		     pPassenger->GetTransportUnit() == this )
+		{
+			pPassenger->Die( false, 0 );
+		}
+		// Death normally removes the passenger. Stale/dead entries cannot run that
+		// callback, and must not block teardown or kill a soldier now aboard another vehicle.
+		if ( !pass.empty() && pass.front() == pPassenger )
+		{
+			pass.pop_front();
+		}
 	}
 
 	for ( std::vector<CPtr<CAIUnit>>::iterator it = onBoard.begin(); it != onBoard.end(); ++it )
@@ -448,7 +459,7 @@ void CMilitaryCar::DelPassenger( const int n )
 	CheckRange( pass, n );
 	std::list<CPtr<CSoldier>>::iterator pos = pass.begin();
 	advance( pos, n );
-	( *pos )->ApplyStatsModifier( pStats->pInnerUnitBonus, false );
+	( *pos )->RemoveStatsModifier( NStatsModifierSource::Transport );
 	pass.erase( pos );
 	//
 	if ( pass.empty() )
@@ -464,7 +475,7 @@ void CMilitaryCar::DelPassenger( CSoldier *pSoldier )
 {
 	NI_ASSERT( find( pass.begin(), pass.end(), pSoldier ) != pass.end(), "Intransport soldier not found" );
 	pass.remove( pSoldier );
-	pSoldier->ApplyStatsModifier( pStats->pInnerUnitBonus, false );
+	pSoldier->RemoveStatsModifier( NStatsModifierSource::Transport );
 
 	//
 	if ( pass.empty() )
@@ -564,6 +575,11 @@ void CMilitaryCar::LookForTarget( CAIUnit *pCurTarget,
                                   CBasicGun **pGun )
 {
 	CAIUnit::LookForTarget( pCurTarget, bDamageUpdated, pBestTarget, pGun );
+
+	if ( UsesAggressiveTargeting() )
+	{
+		return;
+	}
 
 	if ( GetFirstArtilleryGun() != 0 )
 	{
@@ -897,6 +913,18 @@ void CAITransportUnit::SetTowedArtillery( CArtillery *_pTowedArtillery )
 	}
 	pTowedArtillery = _pTowedArtillery;
 	updater.AddUpdate( 0, ACTION_NOTIFY_STATE_CHANGED, this, GetUnitState() );
+}
+
+void CAITransportUnit::GetShootAreas( SShootAreas *pShootAreas, int *pnAreas ) const
+{
+	CMilitaryCar::GetShootAreas( pShootAreas, pnAreas );
+	if ( IsValidObj( pTowedArtillery ) )
+	{
+		// Alt+R queries the selected truck; append its unselectable gun's areas at the gun's own position.
+		int nTowedAreas = 0;
+		pTowedArtillery->GetShootAreas( pShootAreas, &nTowedAreas );
+		*pnAreas += nTowedAreas;
+	}
 }
 
 const int CAITransportUnit::GetUnitState() const

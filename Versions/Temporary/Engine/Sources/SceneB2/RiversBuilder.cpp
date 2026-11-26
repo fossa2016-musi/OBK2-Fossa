@@ -27,10 +27,6 @@
 #define DEF_WATER_TEX_WORLD_SCALING 0.2f
 //#define DEF_WATER_LAYER_HEIGHT 2.0f
 //
-#define DEF_RIVER_RIDGE_WIDTH ( DEF_TILE_SIZE * 4 )
-#define DEF_RIVER_RIDGE_NULL ( DEF_TILE_SIZE * FP_SQRT_2 / DEF_RIVER_RIDGE_WIDTH )
-#define DEF_RIVER_RIDGE_COEFF ( 1.0f / ( 1.0f - DEF_RIVER_RIDGE_NULL ) )
-//
 #define DEF_DEPTH_INTERPOLATE_LEN 5
 #define DEF_DEPTH_INTERPOLATE_COEFF ( 1.0f / ( DEF_DEPTH_INTERPOLATE_LEN - 1 ) )
 //
@@ -376,9 +372,9 @@ void CTerraGen::UpdateRiverHeights( STerrainInfo::SRiver *pRiver,
 		                                 : ( fBottomPreHeight + DEF_RIVER_WATER_LEVEL ) ) +
 		                           0.5f;
 		const float fInvRiverWidth = 1.0f / AI2Vis( pInstance->points[i].fWidth );
-		const int nAlphaCellsNumL = DEF_WATER_ALPHA_INIT + Float2Int( fabs( fTerraHeightL - fWaterHeight ) *
+		const int nAlphaCellsNumL = DEF_WATER_ALPHA_INIT + Float2Int( std::fabs( fTerraHeightL - fWaterHeight ) *
 		                                                              fInvRiverWidth * DEF_WATER_ALPHA_FROM_HEIGHT_COEFF );
-		const int nAlphaCellsNumR = DEF_WATER_ALPHA_INIT + Float2Int( fabs( fTerraHeightR - fWaterHeight ) *
+		const int nAlphaCellsNumR = DEF_WATER_ALPHA_INIT + Float2Int( std::fabs( fTerraHeightR - fWaterHeight ) *
 		                                                              fInvRiverWidth * DEF_WATER_ALPHA_FROM_HEIGHT_COEFF );
 
 		//const CVec2 vPoint( pRiver->precVertsL[i].x, pRiver->precVertsL[i].y );
@@ -961,86 +957,6 @@ STerrainInfo::SRiver *CTerraGen::FindRiverInfo( int nID )
 	return 0;
 }
 
-struct SRiverProfile
-{
-	float operator()( const float x ) const
-	{
-		// TODO: old riverprofile
-		if ( x <= DEF_RIVER_RIDGE_NULL )
-		{
-			return 1.0f;
-		}
-		const float tx = ( x - DEF_RIVER_RIDGE_NULL ) * DEF_RIVER_RIDGE_COEFF;
-		return 1.0f - tx * tx;
-		//return 1.0f - x * x;
-
-		// TODO: new riverprofile
-		//if ( x <= DEF_RIVER_RIDGE_NULL )
-		//	return 1.0f;
-		//const float tx = ( x - DEF_RIVER_RIDGE_NULL ) / ( 1.0f - DEF_RIVER_RIDGE_NULL );
-		//return ( 1 + cos(FP_PI * tx) ) / 2.0f;
-	}
-};
-
-struct SRiverBottomProfile
-{
-	float operator()( const float x ) const
-	{
-		return 1.0f;
-	}
-};
-
-float CTerraGen::GetMaxRiverHeight( const CVec2 &v ) const
-{
-	if ( terrainInfo.rivers.empty() )
-	{
-		return 0.0f;
-	}
-
-	bool bFlag = false;
-	float fHeight = -FP_MAX_VALUE;
-	float fH;
-	SRiverProfile ridgeProfile;
-	SRiverBottomProfile bottomProfile;
-	for ( std::list<STerrainInfo::SRiver>::const_iterator it = terrainInfo.rivers.begin(); it != terrainInfo.rivers.end();
-	      ++it )
-	{
-		if ( IsInsideBB( v, it->vBBMin, it->vBBMax ) )
-		{
-			if ( GetIncRidgeHeight( v, it->ridgeL, &fH, ridgeProfile ) )
-			{
-				fHeight = (std::max)( fHeight, fH );
-				bFlag = true;
-			}
-			if ( GetIncRidgeHeight( v, it->ridgeR, &fH, ridgeProfile ) )
-			{
-				fHeight = (std::max)( fHeight, fH );
-				bFlag = true;
-			}
-		}
-	}
-
-	if ( !bFlag )
-	{
-		for ( std::list<STerrainInfo::SRiver>::const_iterator it = terrainInfo.rivers.begin();
-		      it != terrainInfo.rivers.end();
-		      ++it )
-		{
-			if ( IsInsideBB( v, it->vBBMin, it->vBBMax ) )
-			{
-				if ( GetIncRidgeHeight( v, it->samples, &fH, bottomProfile ) )
-				{
-					fHeight = DEF_RIVER_DEPTH; //fH;
-					bFlag = true;
-					break;
-				}
-			}
-		}
-	}
-
-	return bFlag ? -fHeight : 0.0f;
-}
-
 #define DEF_MAX_UPDATES_COUNT 5
 
 void CTerraGen::UpdateRiversDepthes()
@@ -1190,11 +1106,11 @@ void CTerraGen::UpdateRiversDepthes()
 								GetTerraHeightNative( itCurRiver->precVertsR[nInvInd].x, itCurRiver->precVertsR[nInvInd].y );
 						const float fInvRiverWidth = 1.0f / AI2Vis( pRiverInstance->points[i].fWidth );
 						const int nAlphaCellsNumL =
-								DEF_WATER_ALPHA_INIT +
-								Float2Int( fabs( fTerraHeightL - fWaterHeight ) * fInvRiverWidth * DEF_WATER_ALPHA_FROM_HEIGHT_COEFF );
+								DEF_WATER_ALPHA_INIT + Float2Int( std::fabs( fTerraHeightL - fWaterHeight ) * fInvRiverWidth *
+						                                      DEF_WATER_ALPHA_FROM_HEIGHT_COEFF );
 						const int nAlphaCellsNumR =
-								DEF_WATER_ALPHA_INIT +
-								Float2Int( fabs( fTerraHeightR - fWaterHeight ) * fInvRiverWidth * DEF_WATER_ALPHA_FROM_HEIGHT_COEFF );
+								DEF_WATER_ALPHA_INIT + Float2Int( std::fabs( fTerraHeightR - fWaterHeight ) * fInvRiverWidth *
+						                                      DEF_WATER_ALPHA_FROM_HEIGHT_COEFF );
 
 						//const CVec2 vPoint( itCurRiver->precVertsL[i].x, itCurRiver->precVertsL[i].y );
 						//const float fOpacity = IsPointOnMap( vPoint ) ? pRiverInstance->points[i].fOpacity : 0.0f;
@@ -1310,7 +1226,7 @@ inline bool IsPointUnderTrg( const CVec3 &v,
 	CVec2 vBary;
 	GetBaryCoords( v, p1, p2, p3, &vBary );
 	if ( ( vBary.x > -DEF_EPS ) && ( vBary.y > -DEF_EPS ) && ( ( vBary.x + vBary.y ) < ( 1.0f + DEF_EPS ) ) &&
-	     ( fabs( vNorm.z ) > DEF_EPS ) )
+	     ( std::fabs( vNorm.z ) > DEF_EPS ) )
 	{
 		const float fPlaneZ = ( -fDist - v.x * vNorm.x - v.y * vNorm.y ) / vNorm.z;
 		fDiff = fPlaneZ - v.z;
@@ -1326,7 +1242,7 @@ inline void GetIntersectionOfPlaneAndSegment(
 		std::vector<CVec3> *pIntersVerts, const CVec3 &v1, const CVec3 &v2, const CVec3 &vNorm, const float fDist )
 {
 	const float d = ( v2 - v1 ) * vNorm;
-	if ( fabs( d ) > DEF_EPS )
+	if ( std::fabs( d ) > DEF_EPS )
 	{
 		const float t = -( vNorm * v1 + fDist ) / d;
 		if ( ( t > -DEF_EPS ) && ( t < ( 1.0f + DEF_EPS ) ) )
@@ -1427,7 +1343,7 @@ inline void GetIntersectionOfTrgAndSegment( std::vector<CVec3> &pIntersVerts,
                                             const CVec3 &p3 )
 {
 	const float d = ( v2 - v1 ) * vNorm;
-	if ( fabs( d ) > DEF_EPS )
+	if ( std::fabs( d ) > DEF_EPS )
 	{
 		const float t = -( vNorm * v1 + fDist ) / d;
 		if ( ( t > -DEF_EPS ) && ( t < ( 1.0f + DEF_EPS ) ) )
@@ -1858,11 +1774,13 @@ void CTerraGen::ClampUnderRivers( NMeshData::SMeshData *pData )
 
 void CTerraGen::UpdateHeightsAfterRivers( const int nTileX1, const int nTileY1, const int nTileX2, const int nTileY2 )
 {
+	// the quads' boxes are built once for the whole area, not once per vertex
+	const CRiverHeights riverHeights( terrainInfo.rivers );
 	for ( int g = nTileY1; g <= nTileY2; ++g )
 	{
 		for ( int i = nTileX1; i <= nTileX2; ++i )
 		{
-			terrainInfo.riverHeights[g][i] = GetMaxRiverHeight( CVec2( (float)i * DEF_TILE_SIZE, (float)g * DEF_TILE_SIZE ) );
+			terrainInfo.riverHeights[g][i] = riverHeights.Get( CVec2( (float)i * DEF_TILE_SIZE, (float)g * DEF_TILE_SIZE ) );
 		}
 	}
 }

@@ -3,6 +3,7 @@
 #include "3DLib/Transform.h"
 #include "4dCalcs.h"
 #include "GShadowMap.h"
+#include "Misc/DetMath.h"
 
 #include <algorithm>
 
@@ -90,11 +91,11 @@ static void Split( SPolyhedron *pRes, const SPlane &p )
 	{
 		SPolygon d;
 		SPolygon &s = src.facets[k];
-		for ( int k = 0; k < s.vertices.size(); ++k )
+		for ( int nVertex = 0; nVertex < s.vertices.size(); ++nVertex )
 		{
-			if ( s.vertices[k].w < 0 )
+			if ( s.vertices[nVertex].w < 0 )
 			{
-				s.vertices[k] = -s.vertices[k];
+				s.vertices[nVertex] = -s.vertices[nVertex];
 			}
 		}
 		int iPrev = s.vertices.size() - 1;
@@ -196,7 +197,7 @@ static void SetPlane( SPolygon *pRes, const CVec4 &a, const CVec4 &b, const CVec
 	{
 		fDist = -fDist;
 	}
-	pRes->vPlane.Set( vNormal * fabs( a.w ), fDist );
+	pRes->vPlane.Set( vNormal * std::fabs( a.w ), fDist );
 	Normalize( &pRes->vPlane );
 }
 
@@ -445,7 +446,7 @@ static float SetBits( float f, int nBits, int nBitVal )
 static float CalcNLP( float f )
 {
 	float fR = 7 + f * f;
-	return f * log( fR ) / log( 2.0f ) / sqrt( fR );
+	return f * NDetMath::Log( fR ) / NDetMath::Log( 2.0f ) / std::sqrt( fR );
 }
 
 static void SolveNLP( float fMin, float fMax, float *pfA, float *pfB )
@@ -496,7 +497,7 @@ struct SAreaCalcInfo
 
 static float CalcArea( float fRot, const SAreaCalcInfo &info, CVec4 *pX, CVec4 *pY )
 {
-	float fSin = sin( ToRadian( fRot ) ), fCos = cos( ToRadian( fRot ) );
+	float fSin = NDetMath::Sin( ToRadian( fRot ) ), fCos = NDetMath::Cos( ToRadian( fRot ) );
 
 	CVec3 vX, vY;
 	vX = fCos * info.vXBase + fSin * info.vYBase;

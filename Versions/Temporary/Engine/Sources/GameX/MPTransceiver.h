@@ -1,11 +1,16 @@
 #pragma once
 
 #include "Misc/2Darray.h"
+#include "MPPlayerDrop.h"
 #include "MultiplayerNetPackets.h"
 #include "Server_Client_Common/PacketProcessor.h"
 #include "Transceiver.h"
 
+#include "GameX_export.h"
+
 #include <cstdint>
+#include <list>
+#include <vector>
 
 struct ICommandsHistory;
 struct IServerClient;
@@ -57,6 +62,7 @@ struct SB2StartGameParams
 class CMPTransceiver : public ITransceiver, public CPacketProcessorBase
 {
 	OBJECT_BASIC_METHODS( CMPTransceiver );
+	friend class CMPPlayerDropTestAccess;
 
 	CPtr<IServerClient> pClient;
 	CPtr<IAICmdsAutoMagic> pCmdsSerializer;
@@ -68,8 +74,8 @@ class CMPTransceiver : public ITransceiver, public CPacketProcessorBase
 	std::vector<int> myHistoryHashes;
 #endif
 
-	int nLatency = {};
-	int nSegmentsPackSize = {};
+	int nLatency = 2;
+	int nSegmentsPackSize = 1;
 
 	int nSegment = {}; // номер текущего сегмента
 	// Not serialized here, unlike the single player transceiver's copy of the
@@ -105,6 +111,9 @@ public:
 
 private:
 	std::list<CPtr<IAILogicCommandB2>> aiCommandsToSend;
+	// Keep the small unacknowledged tail alive when surrender tears down peer links.
+	std::list<CPtr<CNetPacket>> departurePackets;
+	int nLastSentSegment = -1;
 
 	struct SPlayer
 	{
@@ -113,6 +122,9 @@ private:
 		bool bLoaded = {};
 		// Reliable peer streams are ordered; keep absolute ticks across ring reuse.
 		int nLastReceivedSegment = -1;
+		// Surviving peers can repair a departed player's trailing input without
+		// reconstructing commands or relying on the destroyed peer connection.
+		std::list<CPtr<CNetPacket>> recoveryPackets;
 
 		SPlayer()
 			: nClientID( -1 )
@@ -127,13 +139,21 @@ private:
 	CDBPtr<NDb::SMapInfo> pMapInfo;
 	int nGameID = {};
 	bool bWaiting = {};
+	bool bDepartureRecovery = false;
 	NTimer::STime timeStartWaiting = {};
 
 	CArray2D<uint32_t> checkSums;
 	int nGameSpeed = {};
 
 	int nFinalSegment = {};
-	std::vector<int> playerRemovalSegments;
+	std::vector<NMPPlayerDrop::SPlayerDrop> playerRemovals;
+	bool bPlayerDropError = false;
+	NTimer::STime timeStartWaitingForRemovedPlayer = {};
+	int nLastMembershipChange = -1;
+	int nNextWorldChecksum = 0;
+	int nReinforcementMismatchSegment = -1;
+	uint16_t wReinforcementVoters = 0;
+	uint16_t wReinforcementOutliers = 0;
 
 private:
 	bool Segment() override
@@ -142,15 +162,22 @@ private:
 	}
 
 	bool IsSegmentPackFinished();
-	bool IsSegmentFinishedByAll( int nSegment );
+	uint16_t GetMissingSegmentPlayers( int nSegment ) const;
 	void SetSegmentFinished( int nPlayer, int nSegment, uint32_t ulCheckSum );
-	void FinalizeSegmentPack();
+	void FinalizeSegmentPack( class CAISegmentFinishedPacket *pPacket );
+	void FillReinforcementCheckpoint( class CAISegmentFinishedPacket *pPacket ) const;
+	int GetAuditInputSegment( int nBoundary ) const;
+	bool CheckWorldChecksums( int nAudited );
+	const class CAISegmentFinishedPacket *FindSegmentPacket( int nPlayer, int nAbsoluteSegment ) const;
+	int VoteOnReinforcements( int nAbsoluteSegment ) const;
+	bool CheckReinforcementVotes( int nAbsoluteSegment, uint16_t wMissing = 0 );
+	void PruneRecoveryCommands();
 	void AdvanceToNextSegment();
 	void ExecuteCommands( int nFromSegment );
 	bool IsAsyncDetected( int nSegment );
 	void SetLagState( int nSegment, bool bOn );
 
-	void ReportAsnycToFile( int segment );
+	void ReportAsnycToFile( int segment, const uint32_t *pChecksums, uint16_t wParticipants );
 
 	bool OnTransciverCommonPacket( class CTransciverCommonPacket *pPacket );
 	bool OnAISegmentFinishedPacket( class CAISegmentFinishedPacket *pPacket );
@@ -164,7 +191,7 @@ private:
 	bool IsPlayerWaitedFor( int nPlayer ) const;
 	int GetSegmentToExecute( const int nSegment ) const;
 	void StopWaitingForPlayer( int nPlayer, int nDropSegment );
-	void ApplyScheduledPlayerRemovals();
+	void FailPlayerDrop( int nPlayer, int nSegment, const char *szReason );
 
 public:
 	CMPTransceiver();
@@ -178,7 +205,8 @@ public:
 	const NDb::SMapInfo *GetMap() const override;
 	void EndGame();
 	void PlayerRemoved( int nPlayer );
-	void SchedulePlayerRemoval( int nPlayer, int nSegment );
+	bool SchedulePlayerRemoval( int nPlayer, int nSegment );
+	void ApplyScheduledPlayerRemovals();
 	static const bool IsGamePacket( const CNetPacket *pPacket );
 
 	int operator&( IBinSaver &f ) override
@@ -209,9 +237,72 @@ public:
 		return nCommonSegment;
 	}
 
+	int GetLatency() const
+	{
+		return nLatency;
+	}
+
+	int GetSegmentsPackSize() const
+	{
+		return nSegmentsPackSize;
+	}
+
+	// Recovery pauses simulation independently of manual pause while packets
+	// continue to be pumped and retained for the surviving cohort.
+	GAMEX_EXPORT void SetDepartureRecovery( bool bRecovering );
+
+	bool IsRecoveringDeparture() const
+	{
+		return bDepartureRecovery;
+	}
+
+	// Replace the output with retained raw packets in player/segment order.
+	GAMEX_EXPORT void GetRecoveryCommands( uint32_t dwPlayers, std::vector<SMPRecoveryCommand> *pCommands ) const;
+	// Compare original stream metadata and payload without changing either packet.
+	static GAMEX_EXPORT bool SameRecoveryCommand( const SMPRecoveryCommand &first, const SMPRecoveryCommand &second );
+	// Requires recovery pause. Reject incomplete prefixes before changing any
+	// receipt counter; existing commands are never deserialized a second time.
+	GAMEX_EXPORT bool RestoreRecoveryCommands( const std::vector<SMPRecoveryCommand> &commands,
+	                                           uint32_t dwPlayers,
+	                                           const std::vector<int> &cutoffs );
+
+	bool HasPlayerDropError() const
+	{
+		return bPlayerDropError;
+	}
+
+	// The manager resolves a confirmed incident before this tick's orders. An empty
+	// outlier mask means the evidence cannot identify a single reporting peer.
+	int GetReinforcementMismatchSegment() const
+	{
+		return nReinforcementMismatchSegment;
+	}
+
+	uint16_t GetReinforcementVoters() const
+	{
+		return wReinforcementVoters;
+	}
+
+	uint16_t GetReinforcementOutliers() const
+	{
+		return wReinforcementOutliers;
+	}
+
+	void AcknowledgeReinforcementDrop( int nPlayer );
+
 	unsigned long GetPlayerMask() const
 	{
 		return wWaitMask;
+	}
+
+	// Inspect the current input barrier without advancing simulation. Timeout
+	// accounting must observe recovered packets even during a local manual pause.
+	GAMEX_EXPORT uint32_t GetCurrentMissingPlayers() const;
+	GAMEX_EXPORT int GetDepartureSegment() const;
+
+	const std::list<CPtr<CNetPacket>> &GetDeparturePackets() const
+	{
+		return departurePackets;
 	}
 
 	int ScheduleGameEnd( const int _nSegment );

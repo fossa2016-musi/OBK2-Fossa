@@ -5,6 +5,7 @@
 #include "port/unicode.h"
 #include "System/FilePath.h"
 #include "System/FileUtils.h"
+#include "System/GeneralSettings.h"
 #include "System/VFS.h"
 #include "System/VFSOperations.h"
 #include "System/WinVFS.h"
@@ -44,7 +45,9 @@ void OpenStreamHolder( SFileStreamHolder *pStreamHolder, const std::string &rszT
 		}
 		else
 		{
-			pStreamHolder->pStream = new CFileStream( rszTextPath, CFileStream::WIN_READ_ONLY );
+			// Redirect physical Editor files without changing Editor/... database IDs.
+			pStreamHolder->pStream =
+					new CFileStream( NSettings::ResolveEditorPath( rszTextPath ), CFileStream::WIN_READ_ONLY );
 		}
 	}
 }
@@ -59,7 +62,7 @@ void CreateStreamHolder( SFileStreamHolder *pStreamHolder, const std::string &rs
 		}
 		else
 		{
-			pStreamHolder->pStream = new CFileStream( rszTextPath, CFileStream::WIN_CREATE );
+			pStreamHolder->pStream = new CFileStream( NSettings::ResolveEditorPath( rszTextPath ), CFileStream::WIN_CREATE );
 		}
 	}
 }
@@ -188,22 +191,12 @@ bool IsValidFileName( const std::string &rszFileName, bool bAbsolutePath )
 	{
 		return false;
 	}
-	int nPos = rszFileName.find( ':' );
-	if ( ( nPos != std::string::npos ) && ( nPos != std::string::npos != 1 ) )
+	const size_t nPos = rszFileName.find( ':' );
+	if ( nPos != std::string::npos )
 	{
-		return false;
-	}
-	else if ( nPos == 1 )
-	{
-		if ( bAbsolutePath )
-		{
-			nPos = rszFileName.find( nPos, ':' );
-			if ( nPos != std::string::npos )
-			{
-				return false;
-			}
-		}
-		else
+		// Only a drive-letter colon is valid in an absolute source path.
+		if ( !bAbsolutePath || nPos != 1 || rszFileName.find( ':', nPos + 1 ) != std::string::npos ||
+		     !( ( rszFileName[0] >= 'A' && rszFileName[0] <= 'Z' ) || ( rszFileName[0] >= 'a' && rszFileName[0] <= 'z' ) ) )
 		{
 			return false;
 		}

@@ -3,6 +3,8 @@
 #include "NetAcks.h"
 #include "port/socket.h"
 
+#include <map>
+
 /////////////////////////////////////////////////////////////////////////////////////
 namespace NNet
 {
@@ -36,8 +38,8 @@ public:
 		// buffer. The test that splits the copy was "nReadPtr + nRes > N_SIZE",
 		// and nReadPtr is unsigned, so a negative size was converted and passed
 		// it, leaving the second length negative and its memcpy enormous. The
-		// one caller whose size comes off the wire, CanReadPacket in NetA4.cpp,
-		// rejects a negative one before getting here, and the ASSERT in Write
+		// frame parser in NetA4.cpp validates wire sizes before getting here,
+		// and the ASSERT in Write
 		// below checks nothing in this tree, so the bound belongs here.
 		const int nRes = (std::min)( (std::max)( nBufSize, 0 ), GetSize() );
 		// Read is the only thing that moves nReadPtr, and does so modulo
@@ -111,13 +113,15 @@ public:
 		return !outList.empty() || channelOutBuf.GetSize() != 0 || !channelOutList.empty();
 	}
 
-	// A datagram carries at most 255 stream bytes, even with a larger UDP limit.
-	bool CanReadMsg() const
+	// Reserve space for every block before acknowledging a complete datagram.
+	bool CanReadMsg( int nBlocks = 1 ) const
 	{
-		return channelInBuf.GetBufSize() >= N_MAX_STREAM_BLOCK_SIZE;
+		return channelInBuf.GetBufSize() >= nBlocks * N_MAX_STREAM_BLOCK_SIZE;
 	}
 
 	void WriteMsg( PACKET_ID nPkt, CBitStream *pBits, int nSizeLimit );
+	bool HasRedundantData() const;
+	int WriteBundle( PACKET_ID nPkt, CBitStream *pBits, bool bAllowExtraBlock );
 	void ReadMsg( CBitStream &bits );
 	void PumpIncoming();
 	void Rollback( const std::vector<PACKET_ID> &pkts );
@@ -126,8 +130,8 @@ public:
 
 private:
 	CRingBuffer<N_STREAM_BUFFER> channelOutBuf;
+	int nOutListOffset;
 	typedef unsigned int CHANNEL_DATA_OFFSET;
-#pragma pack( push, 1 )
 
 	struct SChannelBlock
 	{
@@ -135,26 +139,24 @@ private:
 		unsigned char nLength;
 		char cData[256];
 		PACKET_ID nPkt;
+		bool bRepeated = false;
 
-		int GetSendSize() const
-		{
-			return sizeof( nOffset ) + sizeof( nLength ) + nLength;
-		}
+		void Write( CBitStream &bits ) const;
 
 		static int GetHeaderSize()
 		{
-			return sizeof( CHANNEL_DATA_OFFSET ) + sizeof( unsigned char );
+			return sizeof( nOffset ) + sizeof( nLength );
 		}
 	};
-
-#pragma pack( pop )
 
 	// streaming data control structures
 	// текущее смещение отсылаемых и принимаемых данных
 	CHANNEL_DATA_OFFSET nChannelOutputOffset, nChannelInputOffset;
 	typedef std::list<SChannelBlock> SChannelBlockList;
 	SChannelBlockList channelOutFlyList, channelOutList, channelInList;
-	std::unordered_map<PACKET_ID, PACKET_ID> reassign;
+	// A datagram can carry two offsets, and either copy can acknowledge an offset.
+	// Keep this association until ACK/expiry, never alias a whole packet to another.
+	std::map<PACKET_ID, std::vector<CHANNEL_DATA_OFFSET>> transmissions;
 
 	static bool IsBefore( CHANNEL_DATA_OFFSET border, CHANNEL_DATA_OFFSET test );
 };

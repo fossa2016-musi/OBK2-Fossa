@@ -3,7 +3,9 @@
 #include "AILogic/B2AI.h"
 #include "CommonCommands.h"
 #include "Input/Bind.h"
+#include "Main/CommandsHistory.hpp"
 #include "Misc/2Darray.h"
+#include "ScenarioTracker.h"
 
 #include "GameX_export.h"
 
@@ -274,9 +276,25 @@ int CControlSumHistoryCommand::operator&( IBinSaver &saver )
 // **
 // ************************************************************************************************************************ //
 
+void CDropPlayerCommand::RecordAndExecute( ICommandsHistory *pHistory, int nSegment, int nPlayer )
+{
+	// History retains CPtr references. A temporary CObj would clear and invalidate
+	// the recorded command when this scope ends, replacing its player with -1.
+	CPtr<IAILogicCommandB2> pCommand = new CDropPlayerCommand( nPlayer );
+	pHistory->AddCommand( nSegment, pCommand );
+	pCommand->Execute();
+}
+
 void CDropPlayerCommand::Execute()
 {
-	Singleton<IAILogic>()->NeutralizePlayer( nPlayerToDrop );
+	// Replay must update both unit ownership and the scenario's player-presence flag,
+	// using the same removal path as the live match.
+	Singleton<IScenarioTracker>()->RemovePlayer( nPlayerToDrop );
+}
+
+std::string CDropPlayerCommand::GetDebugInfo() const
+{
+	return fmt::format( "DropPlayer {}", nPlayerToDrop );
 }
 
 REGISTER_SAVELOAD_CLASS( GAMEX, 0x300A73C5, CControlSumCheckCommand )

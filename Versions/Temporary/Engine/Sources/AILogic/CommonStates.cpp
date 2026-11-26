@@ -2,14 +2,17 @@
 
 #include "AckManager.h"
 #include "Artillery.h"
+#include "B2AI.h"
 #include "Building.h"
 #include "Commands.h"
 #include "Common_RTS_AI/PathFinder.h"
 #include "CommonStates.h"
+#include "DBAIConsts.h"
 #include "Diplomacy.h"
 #include "Entrenchment.h"
 #include "ExecutorContainer.h"
 #include "Formation.h"
+#include "GlobalWarFog.h"
 #include "GroupLogic.h"
 #include "GroupMoveExecutor.h"
 #include "Guns.h"
@@ -37,6 +40,7 @@ REGISTER_SAVELOAD_CLASS( AILOGIC, 0x1508D482, CCommonMoveToGridState );
 REGISTER_SAVELOAD_CLASS( AILOGIC, 0x1508D494, CMechUnitRestState );
 REGISTER_SAVELOAD_CLASS( AILOGIC, 0x31130B80, CMoveByFormationState );
 REGISTER_SAVELOAD_CLASS( AILOGIC, 0x1915DB80, CCommonPatrolState );
+REGISTER_SAVELOAD_CLASS( AILOGIC, 0x6B290001, CMechUseSpyglassState );
 extern NTimer::STime curTime;
 extern CDiplomacy theDipl;
 extern CHitsStore theHitsStore;
@@ -51,16 +55,159 @@ START_REGISTER( CommonStatesVars )
 REGISTER_VAR_EX( "aggressive_units", NGlobal::VarBoolHandler, &g_bAgressiveMovement, true, STORAGE_NONE );
 FINISH_REGISTER
 
+int CMechUseSpyglassState::operator&( IBinSaver &saver )
+{
+	saver.Add( 1, static_cast<CStatusUpdatesHelper *>( this ) );
+	saver.Add( 2, &pUnit );
+	saver.Add( 3, &pTurret );
+	saver.Add( 4, &vPoint2Look );
+	saver.Add( 5, &bActive );
+	saver.Add( 6, &bStarted );
+	return 0;
+}
+
+CMechUseSpyglassState::CMechUseSpyglassState( CAIUnit *pOwner, const CVec2 &point )
+	: CStatusUpdatesHelper( EUS_USE_SPY_GLASS, pOwner )
+	, pUnit( pOwner )
+	, vPoint2Look( point )
+	, bActive( true )
+{
+	const auto *pStats = dynamic_cast<const NDb::SMechUnitRPGStats *>( pUnit->GetStats() );
+	if ( pStats && pStats->pExtendedStats && !pStats->pExtendedStats->szBinocularsPlatform.empty() )
+	{
+		for ( int nPlatform = 0; nPlatform < pStats->GetPlatformsSize( pUnit->GetUniqueId() ); ++nPlatform )
+		{
+			if ( pStats->GetPlatform( pUnit->GetUniqueId(), nPlatform ).szRotatePoint ==
+			     pStats->pExtendedStats->szBinocularsPlatform )
+			{
+				// Platform zero is the hull; unavailable turrets also fall back to the hull.
+				if ( nPlatform > 0 && nPlatform <= pUnit->GetNTurrets() )
+				{
+					pTurret = pUnit->GetTurret( nPlatform - 1 );
+				}
+				break;
+			}
+		}
+	}
+}
+
+void CMechUseSpyglassState::Segment()
+{
+	if ( !bActive || !IsValidObj( pUnit ) )
+	{
+		return;
+	}
+	CArtillery *pArtillery = dynamic_cast<CArtillery *>( pUnit.GetPtr() );
+	if ( !bStarted )
+	{
+		// Start after the queue installs this state, so fog updates see the active binocular cone.
+		pUnit->Stop();
+		for ( int i = 0; i < pUnit->GetNGuns(); ++i )
+		{
+			pUnit->GetGun( i )->StopFire();
+		}
+		if ( pTurret )
+		{
+			pTurret->StopTracing();
+			if ( !pArtillery || !pArtillery->IsInInstallAction() )
+			{
+				pTurret->TurnHor( pTurret->GetHorCurAngle() );
+			}
+		}
+		pUnit->SendAcknowledgement( ACK_POSITIVE );
+		pUnit->StartCamouflating();
+		bStarted = true;
+	}
+	InitStatus();
+
+	const CVec2 vToPoint = vPoint2Look - pUnit->GetCenterPlain();
+	if ( fabs2( vToPoint ) > 0.0f )
+	{
+		const uint16_t wDirection = GetDirectionByVector( vToPoint );
+		const uint16_t wRelative = wDirection - pUnit->GetFrontDirection();
+		const uint16_t wLimit = pTurret ? (std::min)( pTurret->GetHorTurnConstraint(), uint16_t( 32768 ) ) : 0;
+		// Passengers can lock a transport turret at its current angle; aim the hull around that offset.
+		const bool bTurretLocked = pTurret && !pTurret->GetRotateTurretState();
+		const uint16_t wHullDirection = wDirection - ( bTurretLocked ? pTurret->GetHorCurAngle() : 0 );
+		const bool bNeedsHull = !pTurret || bTurretLocked || DirsDifference( wRelative, 0 ) > wLimit;
+		if ( bNeedsHull && pUnit->CanRotate() && pUnit->IsIdle() && wHullDirection != pUnit->GetFrontDirection() &&
+		     pUnit->CheckTurn( 1.0f, GetVectorByDirection( wHullDirection ), false, false ) )
+		{
+			// A limited turret may need hull rotation, but binoculars never translate the vehicle.
+			if ( pArtillery )
+			{
+				// Towed guns must finish their normal packing sequence before rotating.
+				if ( !pArtillery->IsInTankPit() )
+				{
+					pArtillery->TurnToDir( wHullDirection, false, true );
+				}
+			}
+			else
+			{
+				pUnit->TurnToDirection( wHullDirection, false, true );
+			}
+		}
+		if ( pTurret && pTurret->GetRotateTurretState() && ( !pArtillery || !pArtillery->IsInInstallAction() ) )
+		{
+			const uint16_t wTurretDirection = wDirection - pUnit->GetFrontDirection();
+			const uint16_t wClamped = wTurretDirection <= 32768
+			                              ? (std::min)( wTurretDirection, wLimit )
+			                              : uint16_t( -(std::min)( 65536 - int( wTurretDirection ), int( wLimit ) ) );
+			if ( pTurret->GetHorFinalAngle() != wClamped )
+			{
+				pTurret->TurnHor( wClamped );
+			}
+		}
+	}
+	// Turret interpolation advances even when the hull is stationary.
+	pUnit->WarFogChanged();
+}
+
+ETryStateInterruptResult CMechUseSpyglassState::TryInterruptState( CAICommand *pCommand )
+{
+	bActive = false;
+	if ( pTurret )
+	{
+		pTurret->StopHorTurning();
+		pTurret->SetCanReturn();
+	}
+	pUnit->WarFogChanged();
+	pUnit->SetCommandFinished();
+	return TSIR_YES_IMMIDIATELY;
+}
+
+void CMechUseSpyglassState::AddSight( SWarFogUnitInfo *pInfo ) const
+{
+	if ( !bActive )
+	{
+		return;
+	}
+	SWarFogSight sight;
+	sight.nRadius = int( (std::min)( SConsts::SPY_GLASS_RADIUS / SConsts::TILE_SIZE / AI_TILES_IN_VIS_TILE,
+	                                 float( theWarFog.GetMaxRadius() ) ) );
+	const uint16_t wFacing = pUnit->GetFrontDirection() + ( pTurret ? pTurret->GetHorCurAngle() : 0 );
+	if ( SConsts::SPY_GLASS_ANGLE < 32768 )
+	{
+		sight.sector = SSector( wFacing - SConsts::SPY_GLASS_ANGLE, wFacing + SConsts::SPY_GLASS_ANGLE );
+	}
+	if ( sight.nRadius > 0 )
+	{
+		pInfo->specialSights.push_back( sight );
+	}
+}
+
 //*******************************************************************
 //*										  CMechAttackUnitState												*
 //*******************************************************************
 
-IUnitState *CMechAttackUnitState::Instance( CAIUnit *pOwner, CAIUnit *pEnemy, bool bAim, const bool bSwarmAttack )
+IUnitState *CMechAttackUnitState::Instance(
+		CAIUnit *pOwner, CAIUnit *pEnemy, bool bAim, const bool bSwarmAttack, bool bStationaryAutoAttack )
 {
-	return new CMechAttackUnitState( pOwner, pEnemy, bAim, bSwarmAttack );
+	return new CMechAttackUnitState( pOwner, pEnemy, bAim, bSwarmAttack, bStationaryAutoAttack );
 }
 
-CMechAttackUnitState::CMechAttackUnitState( CAIUnit *_pOwner, CAIUnit *_pEnemy, bool _bAim, const bool _bSwarmAttack )
+CMechAttackUnitState::CMechAttackUnitState(
+		CAIUnit *_pOwner, CAIUnit *_pEnemy, bool _bAim, const bool _bSwarmAttack, bool _bStationaryAutoAttack )
 	: CFreeFireManager( _pOwner )
 	, lastShootCheck( 0 )
 	, lastEnemyTile( -1, -1 )
@@ -80,7 +227,9 @@ CMechAttackUnitState::CMechAttackUnitState( CAIUnit *_pOwner, CAIUnit *_pEnemy, 
 	, eAttackType( EAT_POOR_PROB )
 	, nBestSide( 0 )
 	, state( ESAS_ESTIMATING )
-	, bAllowMove( g_bAgressiveMovement || theDipl.IsAIPlayer( _pOwner->GetPlayer() ) ? true : bSwarmAttack )
+	, bAllowMove( !_bStationaryAutoAttack && !_pOwner->IsInTankPit() &&
+                ( g_bAgressiveMovement || theDipl.IsAIPlayer( _pOwner->GetPlayer() ) || bSwarmAttack ) )
+	, bStationaryAutoAttack( _bStationaryAutoAttack )
 {
 	fProb.resize( 4, 0 );
 	ResetTime( pEnemy );
@@ -596,6 +745,34 @@ void CMechAttackUnitState::FinishState()
 
 void CMechAttackUnitState::Segment()
 {
+	if ( pUnit->IsInTankPit() )
+	{
+		// Cover also constrains explicit orders and movement phases restored from a saved game.
+		bAllowMove = false;
+		state = ESAS_SIMPLE_FIRING;
+		if ( pGun && ( pGun->GetNAmmo() <= 0 || !pGun->CanShootToUnitWOMove( pEnemy ) ) )
+		{
+			StartAgain();
+		}
+	}
+
+	if ( bStationaryAutoAttack )
+	{
+		// An autonomous shot never follows last-known positions or moves to improve its firing solution.
+		if ( pUnit->GetBehaviourFire() != SBehaviour::EFAtWill || !pUnit->CanShoot() || !IsValidObj( pEnemy ) ||
+		     !pEnemy->IsAlive() || pEnemy->GetHitPoints() <= 0.0f || !pEnemy->IsVisible( pUnit->GetParty() ) ||
+		     theDipl.GetDiplStatus( pUnit->GetPlayer(), pEnemy->GetPlayer() ) != EDI_ENEMY ||
+		     ( !pUnit->IsAggressiveAttacker() && !( pUnit->BlocksLooseAirAttacks() && pEnemy->GetStats()->IsAviation() ) ) )
+		{
+			FinishState();
+			return;
+		}
+		if ( pGun && ( pGun->GetNAmmo() <= 0 || !pGun->CanShootToUnitWOMove( pEnemy ) ) )
+		{
+			StartAgain();
+		}
+	}
+
 	if ( bFinish )
 	{
 		StopFire();
@@ -607,15 +784,19 @@ void CMechAttackUnitState::Segment()
 		{
 			pUnit->ResetShootEstimator( pEnemy, false, pUnit->GetForbiddenGuns() );
 			pGun = pUnit->GetBestShootEstimatedGun();
-			const EUnitAckType eReject = pUnit->GetGunsRejectReason();
-			//CRAP{ VOT ZAPLATKA TAK ZAPLATKA. if being told to attack unit out of range, being
-			// in tankpit - leave tankpit and repeat
-			if ( !pUnit->GetCurCmd()->IsFromAI() && pUnit->IsInTankPit() && ( eReject == ACK_NOT_IN_FIRE_RANGE ) )
+			if ( bStationaryAutoAttack && !pGun )
 			{
-				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ), pUnit );
+				FinishState();
 				return;
 			}
-			//CRAP}
+			const EUnitAckType eReject = pUnit->GetGunsRejectReason();
+			if ( !pGun && pUnit->IsInTankPit() )
+			{
+				// An attack order cannot implicitly leave cover or pursue the target's crew.
+				pUnit->SendAcknowledgement( eReject );
+				FinishState();
+				return;
+			}
 			if ( pGun == 0 )
 			{
 				if ( pEnemy->GetStats()->IsArtillery() )
@@ -656,7 +837,16 @@ void CMechAttackUnitState::Segment()
 	}
 	else if ( pGun->GetNAmmo() == 0 )
 	{
-		StopFire();
+		if ( pGun->GetShell().etrajectory == NDb::SWeaponRPGStats::SShell::TRAJECTORY_FLAME_THROWER ||
+		     ( IsValidObj( pEnemy ) && ( pEnemy->GetStats()->IsArtillery() || pEnemy->GetArtilleryIfCrew() != 0 ) ) )
+		{
+			// An empty preferred weapon must hand these engagements back to the remaining guns.
+			StartAgain();
+		}
+		else
+		{
+			StopFire();
+		}
 	}
 	else
 	{
@@ -673,7 +863,41 @@ void CMechAttackUnitState::Segment()
 			// если можно перевыбирать цель, то выбрать цель
 			if ( bSwarmAttack )
 			{
-				pUnit->AnalyzeTargetScan( pEnemy, damageToEnemyUpdater.IsDamageUpdated(), false );
+				const uint8_t nScanResult = pUnit->AnalyzeTargetScan( pEnemy, damageToEnemyUpdater.IsDamageUpdated(), false );
+				if ( !bFinish && nScanResult == 2 && IsValidObj( pEnemy ) && pEnemy->IsAlive() )
+				{
+					const bool bArtilleryTarget = pEnemy->GetStats()->IsArtillery() || pEnemy->GetArtilleryIfCrew() != 0;
+					bool bRefreshWeapons = bArtilleryTarget;
+					if ( !bRefreshWeapons && pEnemy->IsInfantry() )
+					{
+						for ( int i = 0; i < pUnit->GetNGuns(); ++i )
+						{
+							if ( pUnit->GetGun( i )->GetShell().etrajectory ==
+							     NDb::SWeaponRPGStats::SShell::TRAJECTORY_FLAME_THROWER )
+							{
+								bRefreshWeapons = true;
+								break;
+							}
+						}
+					}
+					if ( bRefreshWeapons )
+					{
+						// Target scanning keeps a live current enemy without reevaluating its weapons.
+						// Also reconsider artillery approaches at this cadence, without interrupting bursts.
+						pUnit->ResetShootEstimator( pEnemy, false, pUnit->GetForbiddenGuns() );
+						CBasicGun *pNewGun = pUnit->GetBestShootEstimatedGun();
+						if ( pNewGun && pNewGun != pGun &&
+						     ( bArtilleryTarget ||
+						       pNewGun->GetShell().etrajectory == NDb::SWeaponRPGStats::SShell::TRAJECTORY_FLAME_THROWER ||
+						       pGun->GetShell().etrajectory == NDb::SWeaponRPGStats::SShell::TRAJECTORY_FLAME_THROWER ) )
+						{
+							// Release only the old gun so secondary weapons can keep firing.
+							pGun->StopFire();
+							bAim = true;
+							StartStateWithGun( pNewGun );
+						}
+					}
+				}
 			}
 			else
 			{
@@ -700,7 +924,17 @@ void CMechAttackUnitState::Segment()
 						}
 						else
 						{
-							FireNow();
+							const IAILogic *pAI = Singleton<IAILogic>();
+							const NDb::SAIGameConsts *pConsts = pAI ? pAI->GetAIConsts() : nullptr;
+							// Keep the first aim, then reuse the mobile attack's repeat-fire timing in a tank pit.
+							if ( pUnit->IsInTankPit() && pConsts && pConsts->bDisableEntrenchmentReloadSlowdown )
+							{
+								FireToEnemy();
+							}
+							else
+							{
+								FireNow();
+							}
 						}
 
 						break;
@@ -746,7 +980,9 @@ ETryStateInterruptResult CMechAttackUnitState::TryInterruptState( CAICommand *pC
 	}
 
 	const SAIUnitCmd &cmd = pCommand->ToUnitCmd();
-	if ( cmd.nCmdType == ACTION_COMMAND_ATTACK_UNIT && GetObjectByCmd( cmd ) == pEnemy )
+	// An explicit order for the same target must be able to replace autonomous stationary fire.
+	if ( cmd.nCmdType == ACTION_COMMAND_ATTACK_UNIT && GetObjectByCmd( cmd ) == pEnemy &&
+	     ( !bStationaryAutoAttack || pCommand->IsStationaryAutoAttack() ) )
 	{
 		return TSIR_NO_COMMAND_INCOMPATIBLE;
 	}
@@ -862,39 +1098,60 @@ void CCommonAttackCommonStatObjState::FinishState()
 	GetUnit()->SetCommandFinished();
 }
 
-void CCommonAttackCommonStatObjState::AnalyzePosition()
+void CCommonAttackCommonStatObjState::AnalyzePosition( bool bPlanApproach )
 {
-	// объект в зоне огня
-	const CVec2 vUnitCenter = GetUnit()->GetCenterPlain();
-	if ( pGun->CanShootToPointWOMove( pObj->GetAttackCenter( vUnitCenter ), 0.0f ) )
+	CAIUnit *pUnit = GetUnit();
+	const bool bTankAttackingBuilding = pObj->GetObjectType() == ESOT_BUILDING && dynamic_cast<CTank *>( pUnit );
+	if ( !bPlanApproach && !bTankAttackingBuilding )
+	{
+		return;
+	}
+
+	const CVec2 vAttackPoint = pObj->GetAttackCenter( pUnit->GetCenterPlain() );
+	if ( pGun->CanShootToPointWOMove( vAttackPoint, 0.0f ) )
 	{
 		FireNow();
 		bAim = false;
+		return;
 	}
-	else if ( pGun->TooCloseToFire( CVec3( pObj->GetAttackCenter( vUnitCenter ), 0.0f ) ) )
+
+	// Recheck the shot while driving, but keep the current path until the tank can fire or reaches its destination.
+	if ( !bPlanApproach )
 	{
-		GetUnit()->SendAcknowledgement( ACK_NOT_IN_FIRE_RANGE );
+		return;
+	}
+	const CVec3 vTarget( vAttackPoint, 0.0f );
+	if ( pGun->TooCloseToFire( vTarget ) )
+	{
+		pUnit->SendAcknowledgement( ACK_NOT_IN_FIRE_RANGE );
 		FinishState();
 	}
 	else if ( bSwarmAttack || g_bAgressiveMovement )
 	{
-		if ( CPtr<IStaticPath> pStaticPath =
-		         CreateStaticPathForStObjAttack( GetUnit(),
-		                                         pObj,
-		                                         pGun->GetWeapon()->fRangeMin,
-		                                         (std::min)( pGun->GetFireRange( 0 ), GetUnit()->GetSightRadius() ),
-		                                         false ) )
+		float fRangeMax = pGun->GetFireRange( 0 );
+		if ( bTankAttackingBuilding && !pGun->InFireRange( vTarget ) )
 		{
-			if ( GetUnit()->GetCenterTile() != pStaticPath->GetFinishTile() )
+			// Movement can stop one waypoint short. Allow for a diagonal step and fire as soon as the gun is in range.
+			fRangeMax = (std::max)( pGun->GetWeapon()->fRangeMin, fRangeMax - FP_SQRT_2 * SConsts::TILE_SIZE );
+		}
+		else
+		{
+			// A direct-fire tank already in range may still need to close to see the target.
+			fRangeMax = (std::min)( fRangeMax, pUnit->GetSightRadius() );
+		}
+		if ( CPtr<IStaticPath> pStaticPath =
+		         CreateStaticPathForStObjAttack( pUnit, pObj, pGun->GetWeapon()->fRangeMin, fRangeMax, false ) )
+		{
+			if ( pUnit->GetCenterTile() != pStaticPath->GetFinishTile() )
 			{
 				bAim = true;
 			}
 
-			GetUnit()->SendAlongPath( pStaticPath, VNULL2, true );
+			pUnit->SendAlongPath( pStaticPath, VNULL2, true );
 		}
 		else
 		{
-			GetUnit()->SendAcknowledgement( ACK_NEGATIVE_NOTIFICATION );
+			pUnit->SendAcknowledgement( ACK_NEGATIVE_NOTIFICATION );
 			FinishState();
 		}
 	}
@@ -902,15 +1159,12 @@ void CCommonAttackCommonStatObjState::AnalyzePosition()
 
 void CCommonAttackCommonStatObjState::AnalyzeShootingObj()
 {
-	if ( GetUnit()->IsIdle() )
+	const bool bIdle = GetUnit()->IsIdle();
+	if ( bIdle && GetUnit()->IsMech() )
 	{
-		if ( GetUnit()->IsMech() )
-		{
-			Analyze( GetUnit(), pGun );
-		}
-
-		AnalyzePosition();
+		Analyze( GetUnit(), pGun );
 	}
+	AnalyzePosition( bIdle );
 }
 
 bool CCommonAttackCommonStatObjState::AttackUnits( CStaticObject *pObj )
@@ -983,8 +1237,7 @@ void CCommonAttackCommonStatObjState::Segment()
 			if ( GetUnit()->GetCurCmd() && !GetUnit()->GetCurCmd()->IsFromAI() && GetUnit()->IsInTankPit() &&
 			     ( GetUnit()->GetGunsRejectReason() == ACK_NOT_IN_FIRE_RANGE ) )
 			{
-				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ),
-				                                 GetUnit() );
+				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), GetUnit() );
 				return;
 			}
 
@@ -1017,7 +1270,7 @@ void CCommonAttackCommonStatObjState::Segment()
 			else
 			{
 				GetUnit()->Lock( pGun );
-				AnalyzePosition();
+				AnalyzePosition( true );
 			}
 		}
 		else

@@ -27,6 +27,7 @@ struct IAIScenarioTracker : public CObjectBase
 	{
 		EGT_SINGLE,
 		EGT_MULTI_FLAG_CONTROL,
+		EGT_MULTI_COOP,
 	};
 
 	struct SKillInfo
@@ -51,6 +52,81 @@ struct IAIScenarioTracker : public CObjectBase
 	virtual void SetGameType( EGameType _eType )
 	{
 		NI_ASSERT( 0, "Illegal call" );
+	}
+
+	// Network participation is independent of the particular multiplayer rules.
+	bool IsMultiplayer() const
+	{
+		return GetGameType() != EGT_SINGLE;
+	}
+
+	bool IsCooperative() const
+	{
+		return GetGameType() == EGT_MULTI_COOP;
+	}
+
+	// A deterministic script result names the winning diplomacy side, not a local player.
+	virtual void SetScriptOutcome( int nWinningSide ) {}
+
+	virtual int GetScriptOutcome() const
+	{
+		return -1;
+	}
+
+	virtual void SetMultiplayerDifficulty( int nDifficulty ) {}
+
+	// The multiplayer map controls automatic starting armies independently of later reinforcements.
+	virtual void SetSpawnStartingUnits( bool bSpawn ) {}
+
+	virtual bool GetSpawnStartingUnits() const
+	{
+		return true;
+	}
+
+	// Disable only the automatic multiplayer call income; scripts may still grant calls directly.
+	virtual void SetAddReinfsWithTimer( bool bAdd ) {}
+
+	virtual bool GetAddReinfsWithTimer() const
+	{
+		return true;
+	}
+
+	virtual void SetBaseReinforcementBonuses( bool bEnabled ) {}
+
+	virtual bool GetBaseReinforcementBonuses() const
+	{
+		return true;
+	}
+
+	// Recordings made before player orders were checked retain their original command semantics.
+	virtual void SetValidatePlayerReinforcements( bool bValidate ) {}
+
+	virtual bool GetValidatePlayerReinforcements() const
+	{
+		return false;
+	}
+
+	// Multiplayer maps can keep their authored recipes instead of nation/tech catalogue replacements.
+	virtual void SetDisableReinforcementOverride( bool bDisable ) {}
+
+	virtual bool GetDisableReinforcementOverride() const
+	{
+		return false;
+	}
+
+	// Signed base ownership bonuses default to the original multiplayer rules.
+	virtual void SetOnBaseCaptureReinfPointsGain( int nPoints ) {}
+
+	virtual int GetOnBaseCaptureReinfPointsGain() const
+	{
+		return 1;
+	}
+
+	virtual void SetOnBaseLostReinfPointsLoss( int nPoints ) {}
+
+	virtual int GetOnBaseLostReinfPointsLoss() const
+	{
+		return -1;
 	}
 
 	// reinforcements

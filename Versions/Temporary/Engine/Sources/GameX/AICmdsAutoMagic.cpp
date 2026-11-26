@@ -20,27 +20,40 @@ CAICmdsAutomagic::CAICmdsAutomagic()
 	byte2msg.push_back( NObjectFactory::GetObjectTypeID( typeid( CUnitCommand ) ) );
 	byte2msg.push_back( NObjectFactory::GetObjectTypeID( typeid( CControlSumCheckCommand ) ) );
 	byte2msg.push_back( NObjectFactory::GetObjectTypeID( typeid( CControlSumHistoryCommand ) ) ); // Test?
-	byte2msg.push_back( NObjectFactory::GetObjectTypeID( typeid( CDropPlayerCommand ) ) );
+	// Reserve the old wire ID. Only agreed match control and replay may apply a player removal.
+	byte2msg.push_back( -1 );
+	// Network type IDs are separate from save/replay registration. Append to preserve existing wire IDs.
+	byte2msg.push_back( NObjectFactory::GetObjectTypeID( typeid( CTransferUnitsCommand ) ) );
 
 	NI_ASSERT( byte2msg.size() < 256, fmt::format( "Too many net messages ({})", byte2msg.size() ) );
 
 	for ( int i = 0; i < byte2msg.size(); ++i )
 	{
-		msg2byte[byte2msg[i]] = i;
+		if ( byte2msg[i] >= 0 )
+		{
+			msg2byte[byte2msg[i]] = i;
+		}
 	}
 }
 
 int CAICmdsAutomagic::GetCommandID( CObjectBase *p )
 {
-	int nTypeID = NObjectFactory::GetObjectTypeID( typeid( *p ) );
-	NI_ASSERT( msg2byte.find( nTypeID ) != msg2byte.end(),
-	           fmt::format( "AI command {} not found", typeid( *p ).name() ) );
-	return msg2byte[nTypeID];
+	if ( !p )
+	{
+		return -1;
+	}
+	const int nTypeID = NObjectFactory::GetObjectTypeID( typeid( *p ) );
+	const auto it = msg2byte.find( nTypeID );
+	// Assertions are disabled in release builds. Never turn an unknown command into wire ID zero.
+	return it != msg2byte.end() ? it->second : -1;
 }
 
 CObjectBase *CAICmdsAutomagic::MakeCommand( int nID )
 {
-	NI_ASSERT( nID >= 0 && nID < msg2byte.size(), fmt::format( "Net message with byte code {} not found", nID ) );
+	if ( nID < 0 || nID >= byte2msg.size() || byte2msg[nID] < 0 )
+	{
+		return nullptr;
+	}
 	return NObjectFactory::MakeObject( byte2msg[nID] );
 }
 

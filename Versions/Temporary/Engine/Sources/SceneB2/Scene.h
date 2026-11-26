@@ -122,6 +122,9 @@ struct IScene : public CObjectBase
 	//
 	virtual bool SetupMode( ESceneMode eMode, bool bEditorMode ) = 0;
 	virtual bool IsEditorMode() = 0;
+	// Live matches cannot expose data from the unfiltered simulation through scene diagnostics.
+	virtual void SetLiveMultiplayer( bool bLive ) = 0;
+	virtual bool IsLiveMultiplayer() const = 0;
 	//
 	virtual void SetSceneConsts( const NDb::SSceneConsts *pSceneConsts ) = 0;
 	virtual const NDb::SSceneConsts *GetSceneConsts() = 0;
@@ -360,7 +363,8 @@ struct IScene : public CObjectBase
 	                           float fMinRadius,
 	                           float fMaxRadius,
 	                           const CVec3 &vColor,
-	                           const CVec2 &vCenter ) = 0;
+	                           const CVec2 &vCenter,
+	                           ESceneMarkerType eMarkerType = ESMT_SHOOT_AREA ) = 0;
 	virtual void AddLineMarker( int nID, const CVec2 &vStart, const CVec2 &vEnd, const CVec3 &vColor ) = 0;
 	virtual void ClearMarkers( ESceneMarkerType eType, int nID ) = 0;
 

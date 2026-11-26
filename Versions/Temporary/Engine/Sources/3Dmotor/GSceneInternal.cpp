@@ -20,8 +20,10 @@
 #include "GSceneUtils.h"
 #include "GShadowVolume.h"
 #include "LoadingCounter.h"
+#include "Misc/DetMath.h"
 #include "Misc/HPTimer.h"
 #include "SuperCollider.h" // for TraceStatic(...)
+#include "WaitingList.h"   // CompactWaitingList, which WalkNotLoadedObjects is
 
 #include <thread>
 // Gfx textures, CRenderContext and the 2D effects; this came in through
@@ -349,7 +351,7 @@ static bool DoesIntersect( const SSphere &s, const SRayInfo &r )
 	{
 		return false;
 	}
-	float fSide = sqrt( sqr( s.fRadius ) - fRo );
+	float fSide = std::sqrt( sqr( s.fRadius ) - fRo );
 	if ( fDist - fSide > r.fLength )
 	{
 		return false;
@@ -504,72 +506,46 @@ static bool CheckOI( CPtrFuncBase<CObjectInfo> *pInfo ) //, SBound *pBV )
 
 void CGScene::WalkNotLoadedObjects()
 {
-	for ( std::vector<CPtr<ISomePart>>::iterator i = toBeLoaded.begin(); i != toBeLoaded.end(); )
-	{
-		ISomePart *pPart = *i;
-		if ( IsValid( pPart ) )
-		{
-			if ( pPart->HasLoadedObjectInfo() )
-			{
-				SBound bv;
-				pPart->GetObjectInfo()->CalcBound( &bv );
-				CVec3 vCenter;
-				float fR;
-				switch ( pPart->GetTransformType() )
-				{
-					case TT_SIMPLE:
-					{
-						const SFBTransform &trans = pPart->GetSimplePos();
-						trans.forward.RotateHVector( &vCenter, bv.s.ptCenter );
-						fR = sqrt( CalcRadius2( bv, trans.forward ) );
-					}
-					break;
-					case TT_NONE:
-						vCenter = bv.s.ptCenter;
-						fR = bv.s.fRadius;
-						break;
-					default:
-						fR = 0;
-						ASSERT( 0 );
-						break;
-				}
-				PlaceToOctree( pPart, pVolume, vCenter, fR, &trackers, false );
-				pDecalsManager->OnCreate( pPart );
-				i = toBeLoaded.erase( i );
-			}
-			else
-			{
-				++i;
-			}
-		}
-		else
-		{
-			i = toBeLoaded.erase( i );
-		}
-	}
-	for ( std::vector<CPtr<CStaticAnimatedPart>>::iterator i = toBeLoadedAnimated.begin();
-	      i != toBeLoadedAnimated.end(); )
-	{
-		CStaticAnimatedPart *pPart = *i;
-		if ( IsValid( pPart ) )
-		{
-			if ( pPart->HasLoadedObjectInfo() )
-			{
-				const SBound &bv = pPart->GetBound();
-				PlaceToOctree( pPart, pVolume, bv.s.ptCenter, bv.s.fRadius, &trackers, true );
-				//pDecalsManager->OnCreate( pPart );
-				i = toBeLoadedAnimated.erase( i );
-			}
-			else
-			{
-				++i;
-			}
-		}
-		else
-		{
-			i = toBeLoadedAnimated.erase( i );
-		}
-	}
+	CompactWaitingList( &toBeLoaded,
+	                    [this]( ISomePart *pPart )
+	                    {
+												SBound bv;
+												pPart->GetObjectInfo()->CalcBound( &bv );
+												// VNULL3 rather than left unwritten: the default arm below sets
+												// only the radius, so an unexpected transform type used to hand
+												// PlaceToOctree an uninitialised centre. ASSERT does not evaluate
+												// its argument in the builds anyone plays, so nothing caught it.
+												CVec3 vCenter = VNULL3;
+												float fR;
+												switch ( pPart->GetTransformType() )
+												{
+													case TT_SIMPLE:
+													{
+														const SFBTransform &trans = pPart->GetSimplePos();
+														trans.forward.RotateHVector( &vCenter, bv.s.ptCenter );
+														fR = std::sqrt( CalcRadius2( bv, trans.forward ) );
+													}
+													break;
+													case TT_NONE:
+														vCenter = bv.s.ptCenter;
+														fR = bv.s.fRadius;
+														break;
+													default:
+														fR = 0;
+														ASSERT( 0 );
+														break;
+												}
+												PlaceToOctree( pPart, pVolume, vCenter, fR, &trackers, false );
+												pDecalsManager->OnCreate( pPart );
+											} );
+
+	CompactWaitingList( &toBeLoadedAnimated,
+	                    [this]( CStaticAnimatedPart *pPart )
+	                    {
+												const SBound &bv = pPart->GetBound();
+												PlaceToOctree( pPart, pVolume, bv.s.ptCenter, bv.s.fRadius, &trackers, true );
+												//pDecalsManager->OnCreate( pPart );
+											} );
 }
 
 CObjectBase *CGScene::CreateGeometry( CPtrFuncBase<CObjectInfo> *pInfo, IMaterial *pMat, const SFullGroupInfo &_ginfo )
@@ -1024,7 +1000,7 @@ void CGScene::SSceneFragmentGroupInfo::FilterParts(
 
 	const SHMatrix &matTransform = pTS->Get().backward;
 	CVec3 vCameraPosition( matTransform._14, matTransform._24, matTransform._34 );
-	if ( fabs( matTransform._44 ) > FP_EPSILON )
+	if ( std::fabs( matTransform._44 ) > FP_EPSILON )
 	{
 		vCameraPosition /= matTransform._44;
 	}
@@ -1394,7 +1370,8 @@ static void AddPCElement( CSceneFragments *pRes, CCombinedPart *p )
 		const CCombinedPart::SPartInfo &r = partsInfo[i];
 		const CCombinedPart::SMaterialInfo &m = p->GetMaterial( r.nMaterial );
 		SPerPartVariables vars = m.vars;
-		float f = ( log( pPart->fAverageTriArea ) - log( fPCLow ) ) / ( log( fPCHigh ) - log( fPCLow ) );
+		float f = ( NDetMath::Log( pPart->fAverageTriArea ) - NDetMath::Log( fPCLow ) ) /
+		          ( NDetMath::Log( fPCHigh ) - NDetMath::Log( fPCLow ) );
 		vars.fFade = Clamp( f, 0.0f, 1.0f );
 
 		CPartFlags pf;
@@ -1635,7 +1612,7 @@ void CGScene::DrawSunFlares( CTransformStack *pTS, NGfx::CRenderContext *pRC )
 	pTS->Get().forward.RotateHVector( &sSunProj, sSun );
 	sSunProj.x = sSunProj.x / sSunProj.w;
 	sSunProj.y = sSunProj.y / sSunProj.w;
-	if ( ( fabs( sSunProj.x ) > 1 ) || ( fabs( sSunProj.y ) > 1 ) || ( sSunProj.w <= 0 ) )
+	if ( ( std::fabs( sSunProj.x ) > 1 ) || ( std::fabs( sSunProj.y ) > 1 ) || ( sSunProj.w <= 0 ) )
 	{
 		fSunFlareCoeff = 0;
 		return;
@@ -1715,15 +1692,15 @@ void CGScene::DrawSunFlares( CTransformStack *pTS, NGfx::CRenderContext *pRC )
 		float fScaleCoeff =
 				fSunFlareCoeff * ( 1.0f + flare.fScale * MakeSunFlareFadeCoeff( sFlare - sHalfScreenRect, sHalfScreenRect ) );
 		MakeSunFlareRect( sPos, sFlare, sDir, CVec2( fXSize, fYSize ), fScaleCoeff );
-		for ( int nTemp = 0; nTemp < 4; ++nTemp )
+		for ( int nCorner = 0; nCorner < 4; ++nCorner )
 		{
 			uint32_t dwVal = 0xFF * fSunFlareCoeff;
 			if ( flare.bFade )
 			{
-				dwVal *= MakeSunFlareFadeCoeff( sPos[nTemp] - sHalfScreenRect, sHalfScreenRect );
+				dwVal *= MakeSunFlareFadeCoeff( sPos[nCorner] - sHalfScreenRect, sHalfScreenRect );
 			}
 			/////
-			sColors[nTemp].a = sColors[nTemp].r = sColors[nTemp].g = sColors[nTemp].b = dwVal;
+			sColors[nCorner].a = sColors[nCorner].r = sColors[nCorner].g = sColors[nCorner].b = dwVal;
 		}
 		////
 		quadRender.AddRect( sPos, sColors, pTexture, CTRect<float>( 0, 0, fXSize, fYSize ) );
@@ -1886,8 +1863,8 @@ CObjectBase *CGScene::CreateDecal( ISomePart *pTarget,
 			{
 				CPtrFuncBase<CObjectInfo> *pGeom;
 				SFBTransform transform;
-				SFullGroupInfo fgInfo;
-				if ( GetGeometryObjectInfo( pTarget, &pGeom, &transform, &fgInfo ) )
+				SFullGroupInfo fgInfoOwn;
+				if ( GetGeometryObjectInfo( pTarget, &pGeom, &transform, &fgInfoOwn ) )
 				{
 					SDiscretePos trans( new CFBTransform( transform ), CVec3( 0, 0, 0 ), 0 );
 					CDecalGeometry *pDecal = new CDecalGeometry( pGeom,

@@ -2,6 +2,8 @@
 
 #include "GameX_export.h"
 
+#include <string>
+
 namespace NDb
 {
 
@@ -57,5 +59,24 @@ const NDb::SLadderRank *GetLadderRank( const NDb::SMultiplayerConsts *pMPConsts,
 // on entry would not make either use safe. A side that does not define the
 // level cannot be played at it, which is what false means here.
 bool IsSideAvailable( const NDb::SMultiplayerConsts *pMPConsts, int nCountry, int nTechLevel );
+
+// The SVG flag nCountry shows at nTechLevel, or an empty path when there is none
+// and the side's ListItemIcon texture should be used.
+//
+// The year looked up is the first one the tech level represents: its FromYear,
+// or for a tech level without one, the year Flags/Mapping.xdb gives its name. A
+// side's FlagAuthority and FlagTerritory name its flag; a side without either is
+// looked up in the same mapping by the bytes of its ListItemIcon image, which is
+// how installed games and mods, whose multiplayer consts this tree does not
+// ship, get flags. Anything none of these covers gives the empty path, so data
+// the mapping does not know keeps its own icons.
+// Exported for MPSideFlags_test, which checks it against an installed game.
+GAMEX_EXPORT std::string GetSideFlagImage( const NDb::SMultiplayerConsts *pMPConsts, int nCountry, int nTechLevel );
+
+// The SVG drawing for the game room's "random country" item, or an empty path
+// when there is none and RandomCountryIcon should be used. The item is not a
+// side and has no years, so only Flags/Mapping.xdb can name one, by the bytes of
+// the RandomCountryIcon image, with an entry's Image.
+GAMEX_EXPORT std::string GetRandomCountryImage( const NDb::SMultiplayerConsts *pMPConsts );
 
 } // namespace NGameX

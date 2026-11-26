@@ -9,6 +9,7 @@
 #include "GroupLogic.h"
 #include "Guns.h"
 #include "ManuverInternal.h"
+#include "Misc/DetMath.h"
 #include "NewUpdater.h"
 #include "PlanePath.h"
 #include "PlanesFormation.h"
@@ -364,16 +365,12 @@ CPlaneSwarmToState::CPlaneSwarmToState( CAviation *pUnit, const CVec2 &_vPoint, 
 
 void CPlaneSwarmToState::Segment()
 {
-	switch ( eState )
+	// On a scout's first tick the completion flag can still belong to its previous maneuver.
+	const bool bStartingScoutLeg = eState == PSTS_ESTIMATING && pPlane->GetStats()->etype == RPG_TYPE_AVIA_SCOUT;
+	if ( eState == PSTS_ESTIMATING )
 	{
-		case PSTS_ESTIMATING:
-			//CRAP{ TEST
-			InitPathToPoint( CVec3( GetPoint(), pPlane->GetCenter().z ), true, false );
-			//CRAP}
-			eState = PSTS_MOVING;
-			break;
-		case PSTS_MOVING:
-			break;
+		InitPathToPoint( CVec3( GetPoint(), pPlane->GetCenter().z ), true, false );
+		eState = PSTS_MOVING;
 	}
 
 	if ( bScanForTarget )
@@ -381,7 +378,7 @@ void CPlaneSwarmToState::Segment()
 		TargetScan();
 	}
 
-	if ( pPlane->GetPlanesFormation()->IsManuverFinished() )
+	if ( !bStartingScoutLeg && pPlane->GetPlanesFormation()->IsManuverFinished() )
 	{
 		TryInterruptState( 0 );
 	}
@@ -825,23 +822,52 @@ CPlaneRestState::CPlaneRestState( CAviation *pUnit )
 			Normalize( &vSpeed );
 		}
 
+		const bool bScout = pUnit->GetStats()->etype == RPG_TYPE_AVIA_SCOUT;
 		CVec2 vPos( pUnit->GetPosB2().x, pUnit->GetPosB2().y );
-		// ensure thant vPos2 is inside map
-		vPos.x = Clamp( vPos.x, 0.0f, 1.0f * GetAIMap()->GetSizeX() * SConsts::TILE_SIZE );
-		vPos.y = Clamp( vPos.y, 0.0f, 1.0f * GetAIMap()->GetSizeY() * SConsts::TILE_SIZE );
-
-		const float fTriangleLength = pref.GetR( pref.GetMaxSpeed() );
+		float fTriangleLength = pref.GetR( pref.GetMaxSpeed() );
+		CVec2 vMapLimit( GetAIMap()->GetSizeX() * SConsts::TILE_SIZE, GetAIMap()->GetSizeY() * SConsts::TILE_SIZE );
+		float fMargin = 0.0f;
+		if ( bScout )
+		{
+			// The queue still owns the completed order's state here. Its destination already includes formation spacing.
+			const IUnitState *pPrevious = pUnit->GetState();
+			if ( dynamic_cast<const CPlaneSwarmToState *>( pPrevious ) ||
+			     dynamic_cast<const CPlaneScoutState *>( pPrevious ) )
+			{
+				vPos = pPrevious->GetPurposePoint();
+			}
+			else if ( !pPrevious )
+			{
+				vPos = pUnit->GetAppearPoint();
+			}
+			// The upper map bounds are exclusive. Keep the whole scout circuit inside them.
+			vMapLimit -= CVec2( 1.0f, 1.0f );
+			fTriangleLength = (std::min)( fTriangleLength, 0.5f * (std::min)( vMapLimit.x, vMapLimit.y ) );
+			fMargin = fTriangleLength;
+		}
+		vPos.x = Clamp( vPos.x, fMargin, vMapLimit.x - fMargin );
+		vPos.y = Clamp( vPos.y, fMargin, vMapLimit.y - fMargin );
 		const CVec2 vPoint1( vPos + vSpeed * fTriangleLength );
 		const int nRot = NRandom::Random( 0, 1 ) == 0 ? 1 : -1;
 		RecordRandomCall();
-		const CVec2 vPoint2( vPos + fTriangleLength *
-		                                ( ( sqrt( 3.0f ) * 0.5f ) * nRot * CVec2( vSpeed.y, -vSpeed.x ) - 0.5f * vSpeed ) );
-		const CVec2 vPoint3(
-				vPos + fTriangleLength * ( -( sqrt( 3.0f ) * 0.5f ) * nRot * CVec2( vSpeed.y, -vSpeed.x ) - 0.5f * vSpeed ) );
+		const CVec2 vPoint2( vPos + fTriangleLength * ( ( std::sqrt( 3.0f ) * 0.5f ) * nRot * CVec2( vSpeed.y, -vSpeed.x ) -
+		                                                0.5f * vSpeed ) );
+		const CVec2 vPoint3( vPos +
+		                     fTriangleLength *
+		                         ( -( std::sqrt( 3.0f ) * 0.5f ) * nRot * CVec2( vSpeed.y, -vSpeed.x ) - 0.5f * vSpeed ) );
 
-		AddPoint( vPoint2 );
-		AddPoint( vPoint3 );
-		AddPoint( vPoint1 );
+		if ( bScout )
+		{
+			vPatrolPoints = { vPoint2, vPoint3, vPoint1 };
+			// Start circling now, before the straight-ahead continuation takes the scout away from its station.
+			StartPatrolLeg();
+		}
+		else
+		{
+			AddPoint( vPoint2 );
+			AddPoint( vPoint3 );
+			AddPoint( vPoint1 );
+		}
 #ifndef _FINALRELEASE
 		if ( NGlobal::GetVar( "plane_rest_state_markers", 0 ) )
 		{
@@ -861,8 +887,21 @@ CPlaneRestState::CPlaneRestState( CAviation *pUnit )
 			DebugInfoManager()->CreateSegment( NDebugInfo::OBJECT_ID_GENERATE, segm, 2, NDebugInfo::WHITE );
 		}
 #endif
-		// let plane finish current manuver
-		// InitPathToPoint( CVec3( GetPoint(), pPlane->GetPreferencesB2().GetPatrolHeight() ), true, true );
+	}
+}
+
+void CPlaneRestState::StartPatrolLeg()
+{
+	const CVec3 vPoint( GetPoint(), pPlane->GetPreferencesB2().GetPatrolHeight() );
+	if ( pPlane->GetStats()->etype == RPG_TYPE_AVIA_SCOUT )
+	{
+		// These waypoints describe a fixed circuit. Extending a short turn would move its endpoint off station.
+		pPlane->GetPlanesFormation()->CreatePointManuver( vPoint, true );
+		bEconomyMode = true;
+	}
+	else
+	{
+		InitPathToPoint( vPoint, true, true );
 	}
 }
 
@@ -877,7 +916,7 @@ void CPlaneRestState::Segment()
 		if ( pFormation->IsManuverFinished() )
 		{
 			ToNextPoint();
-			InitPathToPoint( CVec3( GetPoint(), pPlane->GetPreferencesB2().GetPatrolHeight() ), true, true );
+			StartPatrolLeg();
 		}
 		PathSegment();
 	}
@@ -1322,7 +1361,7 @@ CPlaneLeaveState::CPlaneLeaveState( CAviation *_pPlane )
 	                                                            : vMapSize.x + LEAVE_DISSAPEAR_DISTANCE,
 	                         vCenter.y );
 	const CVec2 vAwayPoint =
-			fabs( vAwayPoint1.y - vCenter.y ) < fabs( vAwayPoint2.x - vCenter.x ) ? vAwayPoint1 : vAwayPoint2;
+			std::fabs( vAwayPoint1.y - vCenter.y ) < std::fabs( vAwayPoint2.x - vCenter.x ) ? vAwayPoint1 : vAwayPoint2;
 
 	InitPathToPoint( CVec3( vAwayPoint, pPlane->GetCenter().z ), true, true );
 }
@@ -1668,7 +1707,8 @@ void CPlanePatrolState::CEnemyContainer::SetUnitEnemy( CAIUnit *pNewEnemy )
 		const CDBPtr<NDb::SMechUnitRPGStats> pStats = dynamic_cast<const NDb::SMechUnitRPGStats *>( pOwner->GetStats() );
 		if ( pStats && pStats->pGAPAirAttackModifier )
 		{
-			pOwner->ApplyStatsModifier( pStats->pGAPAirAttackModifier, bNeedModif );
+			pOwner->SetStatsModifier( NStatsModifierSource::AirAttack,
+			                          bNeedModif ? pStats->pGAPAirAttackModifier.GetPtr() : nullptr );
 		}
 		bModifApplied = bNeedModif;
 		//DebugTrace( "%s to unit %d due %d", bModifApplied ? "Modificators applied" : "Modificatiors cleared", pOwner->GetUniqueID(), pNewEnemy ? pNewEnemy->GetUniqueID() : 0 );
@@ -1832,10 +1872,11 @@ CPlaneShturmovikPatrolState::CPlaneShturmovikPatrolState(
 	if ( pStats->wDivingAngle != 0 )
 	{
 		const float fBetta = ( PI - fDiveAngle ) / 2.0f;
-		fStartAttackDist = ( fVertTurnRadius / tan( fBetta ) ) + ( pPlane->GetCenter().z / tan( fDiveAngle ) ) +
+		fStartAttackDist = ( fVertTurnRadius / NDetMath::Tan( fBetta ) ) +
+		                   ( pPlane->GetCenter().z / NDetMath::Tan( fDiveAngle ) ) +
 		                   pStats->fSpeed * 3 * SConsts::AI_SEGMENT_DURATION;
 
-		fFinishAttckDist = SPlanesConsts::GetMinHeight() / tan( fDiveAngle );
+		fFinishAttckDist = SPlanesConsts::GetMinHeight() / NDetMath::Tan( fDiveAngle );
 		//TODO{ check for gun ammo and bombs and send ack if no ammo
 		if ( !bAmmoRemains )
 		{
@@ -2035,7 +2076,7 @@ void CPlaneShturmovikPatrolState::Segment()
 					bDiveInProgress = true;
 				}
 				TryBurstAllGuns();
-				if ( fabs( pPlane->GetPlanesFormation()->GetManuver()->GetEndPoint().z - enemie.GetZ() ) >
+				if ( std::fabs( pPlane->GetPlanesFormation()->GetManuver()->GetEndPoint().z - enemie.GetZ() ) >
 				     SPlanesConsts::GetMinHeight() )
 				{
 					// too low height, maneuver was canceled by itself
@@ -2177,7 +2218,7 @@ bool CPlaneShturmovikPatrolState::IsTargetBehind( const CVec2 &vTarget ) const
 void CPlaneShturmovikPatrolState::TryBurstAllGunsToPoints()
 {
 	const CVec3 vSpeed( pPlane->GetSpeedB2() );
-	if ( fabs( vSpeed.z ) < fabs( vSpeed.x, vSpeed.y ) * 0.01f && vSpeed.z < -FP_EPSILON )
+	if ( std::fabs( vSpeed.z ) < fabs( vSpeed.x, vSpeed.y ) * 0.01f && vSpeed.z < -FP_EPSILON )
 	{
 		return;
 	}
@@ -2219,13 +2260,13 @@ void CPlaneShturmovikPatrolState::TryDropBombs()
 				// атака бомбами.
 				if ( !pGun->IsFiring() && pGun->GetRestTimeOfRelax() == 0 && pGun->GetNAmmo() != 0 )
 				{
-					const CVec3 vSpeed3( pPlane->GetSpeedB2() );
+					const CVec3 vCurSpeed3( pPlane->GetSpeedB2() );
 					const CVec3 vCurPoint3( pPlane->GetPosB2() );
 					const CVec2 vCurPoint2( vCurPoint3.x, vCurPoint3.y );
 					const float fTimeToFly = CBombBallisticTraj::GetTimeOfFly(
-							pPlane->GetZ() - GetHeights()->GetZ( pPlane->GetCenterPlain() ), vSpeed3.z );
+							pPlane->GetZ() - GetHeights()->GetZ( pPlane->GetCenterPlain() ), vCurSpeed3.z );
 					const CVec3 vTrajFinish(
-							CBombBallisticTraj::CalcTrajectoryFinish( vCurPoint3, vSpeed3, VNULL2, fTimeToFly ) );
+							CBombBallisticTraj::CalcTrajectoryFinish( vCurPoint3, vCurSpeed3, VNULL2, fTimeToFly ) );
 					const float fDisp = pGun->GetDispersion() * pPlane->GetCenter().z / pGun->GetFireRangeMax();
 
 					if ( fabs( CVec2( vTrajFinish.x, vTrajFinish.y ) - enemie.GetCenter() ) < fDisp * 2.0f )
@@ -2448,11 +2489,11 @@ void CPlaneFlyDeadState::CDeadZone::Init()
 
 void CPlaneFlyDeadState::CDeadZone::AdjustEscapePoint( CVec2 *pPoint )
 {
-	const float fXMaxDiff = fabs( pPoint->x - fMaxX );
-	const float fXMinDiff = fabs( pPoint->x - fMinX );
+	const float fXMaxDiff = std::fabs( pPoint->x - fMaxX );
+	const float fXMinDiff = std::fabs( pPoint->x - fMinX );
 
-	const float fYMaxDiff = fabs( pPoint->y - fMaxY );
-	const float fYMinDiff = fabs( pPoint->y - fMinY );
+	const float fYMaxDiff = std::fabs( pPoint->y - fMaxY );
+	const float fYMinDiff = std::fabs( pPoint->y - fMinY );
 
 	const float fXDiff = (std::min)( fXMaxDiff, fXMinDiff );
 	const float fYDiff = (std::min)( fYMaxDiff, fYMinDiff );

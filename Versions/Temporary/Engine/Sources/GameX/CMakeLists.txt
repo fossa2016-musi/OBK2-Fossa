@@ -9,9 +9,13 @@ set(SOURCES
     CommandsHistory.cpp
     CommandsSender.cpp
     CommonCommands.cpp
+    CoopPlayerInfo.cpp
+    CoopScriptChecksum.cpp
     CustomMissions.cpp
     DBConsts.cll
     DBConsts.cpp
+    DBFlags.cll
+    DBFlags.cpp
     dbgameoptions.cll
     dbgameoptions.cpp
     DBGameRoot.cll
@@ -23,6 +27,8 @@ set(SOURCES
     DBWrapReinf.cpp
     DummyInterface.cpp
     GameRoomData.cpp
+    MessageParts.cpp
+    WeaponReloadBackground.cpp
     Initialization.cpp
     InterfaceArmyBranchDlg.cpp
     InterfaceArmyScreen.cpp
@@ -79,12 +85,15 @@ set(SOURCES
     MissionWarFog.cpp
     MODSetup.cpp
     MouseTranslator.cpp
+    MPCoopRules.cpp
     MPInterfaceData.cpp
     MPLANTest.cpp
     MPLobbyData.cpp
     MPManager.cpp
+    MPConnectionSettings.cpp
     MPManagerMode.cpp
     MPManagerModeClients.cpp
+    MPManagerModeRecovery.cpp
     MPManagerModeGameControl.cpp
     MPManagerModeLAN.cpp
     MPManagerModeMessages.cpp
@@ -98,6 +107,7 @@ set(SOURCES
     MultiplayerTestNet.cpp
     PlayMovieInterface.cpp
     ProfileManagerMenu.cpp
+    ReplayPlayerInfo.cpp
     SaveLoadHelper.cpp
     ScenarioTracker.cpp
     ScenarioTrackerMP.cpp
@@ -107,6 +117,7 @@ set(SOURCES
     SuperWeapon.cpp
     UIElementsHelper.cpp
     UnitFullInfoHelper.cpp
+    UnitIconCache.cpp
     Utils.cpp
     WorldClient.cpp
     WorldClientActions.cpp

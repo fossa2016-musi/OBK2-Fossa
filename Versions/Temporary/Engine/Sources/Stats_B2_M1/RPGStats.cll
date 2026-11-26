@@ -589,6 +589,20 @@ class SWeaponRPGStats : public SCommonRPGStats
 		SProjectile *_visProjectile;
 		// optional guided missile parameters
 		SMissleParams *_MissleParams;
+		// base power to bypass a unit's reduced combat AABB
+		float _AABBCrackBase = 0.0;
+		// symmetric random variation of AABB crack power
+		float _AABBCrackRandom = 0.0;
+		// base power to bypass a unit's cover roll
+		float _CoverCrackBase = 0.0;
+		// symmetric random variation of cover crack power
+		float _CoverCrackRandom = 0.0;
+		// Base power compared with unit area-damage resistance in ResistanceBased mode.
+		[preserveDefault]
+		float _AreaCrackingBase = 0.5;
+		// Symmetric random variation of area crack power.
+		[preserveDefault]
+		float _AreaCrackingRandom = 0.5;
 
 		#include "include_WeaponRPGStats_Shell.h"
 	};
@@ -1350,6 +1364,27 @@ class SUnitBaseRPGStats : public SHPObjectRPGStats
 	SArmorPattern *_ArmorPattern;
 	// exp to receive, then kill this unit
 	float _ExpPrice = 1;
+	// minimum strength resisting a shell's AABB crack power
+	[chunkID = 36; preserveDefault]
+	float _AABBStrengthMin = 1.0;
+	// maximum strength resisting a shell's AABB crack power
+	[chunkID = 37; preserveDefault]
+	float _AABBStrengthMax = 1.0;
+	// minimum strength resisting a shell's cover crack power
+	[chunkID = 38; preserveDefault]
+	float _CoverStrengthMin = 1.0;
+	// maximum strength resisting a shell's cover crack power
+	[chunkID = 39; preserveDefault]
+	float _CoverStrengthMax = 1.0;
+	// (meter) camouflage detection range override; values <= 0 use AI.WarFog.CamouflageOpenRadius, always capped by sight
+	[chunkID = 40; preserveDefault]
+	float _SpyDiscoveryRange = -1.0;
+	// Minimum resistance compared with shell area crack power in ResistanceBased mode.
+	[chunkID = 41]
+	float _AreaDmgResistanceMin = 0.0;
+	// Maximum resistance compared with shell area crack power in ResistanceBased mode.
+	[chunkID = 42; preserveDefault]
+	float _AreaDmgResistanceMax = 1.0;
 
 	#include "include_UnitBaseRPGStats.h"
 };
@@ -1492,6 +1527,19 @@ struct SJoggingParams
 
 forward class SAmphibianStats;
 
+[export]
+struct SSpecialSight
+{
+	// Start angle in radians relative to the platform facing; positive follows the unit rotation direction
+	float _AngleStartRad = 0.0;
+	// End angle in radians; intervals wrap across zero, equal endpoints disable the sight
+	float _AngleEndRad = 0.0;
+	// Extra sight range in the same units as Sight; normal sight modifiers and AIConsts WarFog MaxRadius apply
+	float _SightRange = 0.0;
+	// Exact platform RotatePoint name; empty uses hull facing, an unknown name disables this sight
+	string _PlatformName;
+};
+
 /* Resource IDs share the object factory with AI save/load classes; 0x1919A2C1 is AI_HELICOPTER. */
 [typeID = 0x1919A2D0; export]
 class SExtendedStats
@@ -1500,6 +1548,14 @@ class SExtendedStats
 	bool _ForwardTowed = false;
 	// Radians added to ballistic launch elevation; speed adjusts to reach the target, positive raises the arc
 	float _VerticalOffsetAngleRad = 0.0;
+	// Additional sight sectors, combined with the unit's normal sight; empty by default
+	SSpecialSight _SpecialSightsArray[];
+	// Tanks and non-AA SPGs automatically fire at enemies visible to their side within weapon range, without chasing
+	bool _AggressiveAttacker = false;
+	// RotatePoint of the platform used for Binoculars; empty or unknown uses the hull
+	string _BinocularsPlatform = "";
+	// Autonomous aircraft attacks fire from the current position; explicit attack orders may still pursue
+	bool _BlockLooseAirAttacks = false;
 };
 
 [typeID = 0x11069B80; type_defs = "NDb::SJoggingParams;SJoggingParams"]

@@ -68,6 +68,16 @@ option(ENABLE_UBSAN "build with UndefinedBehaviorSanitizer" OFF)
 # warning on either compiler reports at any level. clang only; see
 # docs/Sanitizers.md.
 option(ENABLE_TYSAN "build with TypeSanitizer (clang only)" OFF)
+# Frame pointers, for profiling. perf's default dwarf unwinder copies a slice
+# of stack per sample and unwinds it afterwards, which works on any build but
+# costs bandwidth, so it caps the sample rate and still truncates when the stack
+# is deeper than the slice. A frame pointer walk is free per sample and has no
+# depth limit: launch.sh --profile perf with BK2_PERF_CALLGRAPH=fp uses it. It
+# only reaches as far as code built this way, though. The distribution's libc
+# and Mesa, and DXVK unless built with the same flag, use rbp as an ordinary
+# register, so a walk that starts inside the driver stops there. Off by default
+# because it takes a register from every function, a cost of a few percent.
+option(ENABLE_FRAME_POINTERS "keep frame pointers so perf can unwind with --call-graph=fp (GCC/clang)" OFF)
 
 # ASan and TSan both map shadow memory over the whole address space, and they
 # want the same regions, so a binary carrying both aborts as it starts. Said
@@ -151,6 +161,14 @@ if(ENABLE_ASAN OR ENABLE_TSAN OR ENABLE_UBSAN)
     endif()
 endif()
 
+# The leaf flag as well, or a sample that lands in a function that calls
+# nothing loses that function's caller: the leaf never sets up a frame, so the
+# walk starts from the frame below it. MSVC has no equivalent switch on x64,
+# where the Windows unwinder reads .pdata instead.
+if(ENABLE_FRAME_POINTERS AND NOT MSVC)
+    add_compile_options(-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer)
+endif()
+
 # Every engine module is a shared library and they are installed beside the
 # executable, which is where Windows looks by default and ELF does not. Recording
 # $ORIGIN means the installed game finds its own libraries without the caller
@@ -173,6 +191,11 @@ find_package(Threads REQUIRED)
 if(MSVC)
   add_compile_options("/nologo")
   add_link_options("/nologo")
+  # The Release presets use RelWithDebInfo, whose MSVC defaults enable
+  # incremental linking. Repeated links accumulate PDB state until large modules
+  # hit LNK1140. Use full links for this configuration while keeping /debug;
+  # Debug retains incremental linking for its faster edit-build cycle.
+  add_link_options("$<$<CONFIG:RelWithDebInfo>:/INCREMENTAL:NO>")
   # Scoped to the compilers that understand them: ml/ml64 rejects each of these
   # with warning A4018 now that ASM_MASM is an enabled language.
   add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/wd4251>")
@@ -252,6 +275,7 @@ include(cmake/spdlog.cmake)
 # symbols.cmake first: granny.cmake and bk2_targets.cmake install PDBs with it.
 include(cmake/symbols.cmake)
 include(cmake/granny.cmake)
+include(cmake/musl-libm.cmake)
 include(cmake/ffmpeg.cmake)
 include(cmake/crashpad.cmake)
 include(cmake/versioninfo.cmake)
@@ -260,8 +284,10 @@ include(cmake/exportheader.cmake)
 # build-tree directory and relies on that directory being on the include path.
 include(cmake/squish.cmake)
 include(cmake/freetype.cmake)
+include(cmake/lunasvg.cmake)
 # game data rather than code: the open fonts as a patch archive for Data
 include(cmake/fontpak.cmake)
+include(cmake/flagpak.cmake)
 # also data: the custom-mission maps that are in Complete and not in the data tree
 include(cmake/testmaps.cmake)
 include(cmake/pch.cmake)

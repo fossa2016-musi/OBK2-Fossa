@@ -1,6 +1,15 @@
 #pragma once
 
 #include "SceneB2/WeatherVisual.h"
+#include "System/Time.h"
+
+#include "AILogic_export.h"
+
+namespace NDb
+{
+enum EReinforcementType : int;
+struct SReinforcement;
+} // namespace NDb
 
 class CWeather
 {
@@ -30,7 +39,15 @@ public:
 
 	void Clear();
 
-	bool IsActive() const;
+	AILOGIC_EXPORT bool IsActive() const;
+	static AILOGIC_EXPORT bool RequiresClearWeather( int nPlayer, const NDb::SReinforcement &reinforcement );
+
+	bool CanCallPlayerReinforcement( int nPlayer, const NDb::SReinforcement &reinforcement ) const
+	{
+		return !IsActive() || !RequiresClearWeather( nPlayer, reinforcement );
+	}
+
+	bool CanCallAviation( int nPlayer, NDb::EReinforcementType eType ) const;
 	void Segment();
 
 	// turn on/off weather manually
@@ -39,3 +56,5 @@ public:
 	// turn on/off automatic weather changes
 	void SwitchAutomatic( const bool bSwitchAutomatic );
 };
+
+extern AILOGIC_EXPORT CWeather theWeather;

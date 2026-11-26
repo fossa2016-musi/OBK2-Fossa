@@ -10,6 +10,7 @@
 #include "Main/MainLoopCommands.h"
 #include "Misc/StringConversions.h"
 #include "Misc/StrProc.h"
+#include "MPCoopRules.h"
 #include "MPManagerMode.h"
 #include "MPPacketTraceLog.h"
 #include "MPTransceiver.h"
@@ -18,6 +19,7 @@
 #include "ScenarioTracker.h"
 #include "Server_Client_Common/ChatPackets.h"
 
+#include <algorithm>
 #include <cstdint>
 
 #include <fmt/format.h>
@@ -37,18 +39,38 @@ bool CMPManagerMode::OnCreateGameMessage( SMPUICreateGameMessage *pMsg )
 	{
 		szPassword = "";
 	}
-	gameDesc.eType = SB2GameSpecificData::EGT_FLAG_CONTROL_2;
-
 	gameDesc.nPlayers = pMsg->info.nPlayersMax;
+	std::string szError;
+	if ( !NGameX::ResolveMultiplayerMapRules( &gameDesc, &szError ) )
+	{
+		auto *pFailure = new SMPUIGameRoomInitMessage( SMPUIGameRoomInitMessage::ERR_CONNECT_FAILED );
+		pFailure->szDetail = szError;
+		PushMessage( pFailure );
+		return true;
+	}
 
 	// Arrange slots
 	slots.clear();
-	slots.resize( gameDesc.nPlayers );
-	slots[0].szName = szMPName; // Add self
-	slots[0].bPresent = true;
-	slots[0].nClientID = GetOwnClientID();
-	nHostClientID = slots[0].nClientID;
-	nOwnSlot = 0;
+	slots.resize( NGameX::GetMultiplayerSlotCount( gameDesc ) );
+	nOwnSlot = -1;
+	for ( int i = 0; i < slots.size(); ++i )
+	{
+		// Map AI/neutral slots keep their simulation IDs, but cannot accept a peer.
+		slots[i].bAccept = !NGameX::IsHumanMultiplayerSlot( gameDesc, i );
+		if ( !slots[i].bAccept && nOwnSlot < 0 )
+		{
+			nOwnSlot = i;
+		}
+	}
+	slots[nOwnSlot].szName = szMPName;
+	slots[nOwnSlot].bPresent = true;
+	slots[nOwnSlot].nClientID = GetOwnClientID();
+	slots[nOwnSlot].nCountry = NGameX::GetAllowedMultiplayerNationsForSlot( gameDesc, nOwnSlot ).front();
+	if ( NGameX::IsMultiplayerNationSelectionDisabled( gameDesc ) )
+	{
+		slots[nOwnSlot].bRandomCountry = false;
+	}
+	nHostClientID = slots[nOwnSlot].nClientID;
 	nSlotsUsed = 1;
 
 	bGameRoomInit = false;
@@ -78,6 +100,9 @@ bool CMPManagerMode::OnJoinGameMessage( SMPUIJoinGameMessage *pMsg )
 
 			bFound = true;
 			// Init all necessary data
+			gameDesc = SB2GameSpecificData();
+			gameDesc.nPlayers = game.nMaxPlayers;
+			gameDesc.eType = static_cast<SB2GameSpecificData::EGameType>( game.nGameType );
 			slots.clear();
 			slots.resize( game.nMaxPlayers );
 			nOwnSlot = -1;
@@ -121,6 +146,18 @@ bool CMPManagerMode::OnStartGameMessage( SMPUIMessage *pMsg )
 {
 	// This happens only on the host side, so send StartGame packets to all
 	NI_VERIFY( IsGameHost(), "PRG: Should be a host to start the game", return true );
+	std::string szError;
+	if ( !NGameX::ValidateMultiplayerLobby( gameDesc, slots, &szError ) )
+	{
+		// Recheck authoritative state: UI controls are not a map-rule boundary.
+		PushMessage( new SMPUIChatMessage( "", NStr::ToUnicode( szError ) ) );
+		auto *pUpdate = new SMPUIUpdateSlotMessage;
+		pUpdate->nSlot = nOwnSlot;
+		pUpdate->info = slots[nOwnSlot];
+		PushMessage( pUpdate );
+		return true;
+	}
+	nSlotsUsed = NGameX::GetPresentMultiplayerPlayerCount( slots );
 	SendStartGamePacket();
 	StartGame();
 	return true;
@@ -156,6 +193,23 @@ bool CMPManagerMode::OnUpdateSlotMessage( SMPUIUpdateSlotMessage *pMsg )
 
 	SMPSlot &oldSlot = slots[pMsg->nSlot];
 	SMPSlot &newSlot = pMsg->info;
+	if ( !NGameX::IsHumanMultiplayerSlot( gameDesc, pMsg->nSlot ) )
+	{
+		return true;
+	}
+	if ( NGameX::IsCoopGame( gameDesc ) )
+	{
+		newSlot.nTeam = 0;
+	}
+	const auto nations = NGameX::GetAllowedMultiplayerNationsForSlot( gameDesc, pMsg->nSlot );
+	if ( newSlot.bPresent && std::find( nations.begin(), nations.end(), newSlot.nCountry ) == nations.end() )
+	{
+		return true;
+	}
+	if ( NGameX::IsMultiplayerNationSelectionDisabled( gameDesc ) )
+	{
+		newSlot.bRandomCountry = false;
+	}
 
 	if ( IsInGameRoom() )
 	{
@@ -166,12 +220,21 @@ bool CMPManagerMode::OnUpdateSlotMessage( SMPUIUpdateSlotMessage *pMsg )
 			{
 				KickPlayerFromSlot( pMsg->nSlot );
 				RemoveClient( oldSlot.nClientID, true );
-				--nSlotsUsed;
+				// RemoveClient already removes this peer from the room count.
 			}
 		}
 		uint16_t wOldConnectMask = oldSlot.wConnectedTo;
 		oldSlot = newSlot;
 		oldSlot.wConnectedTo = wOldConnectMask;
+		if ( IsGameHost() && !newSlot.bPresent )
+		{
+			// A kick queued the removed player's old ready/closed state. Publish the
+			// host's final open/closed choice afterwards so its own UI agrees too.
+			auto *pUpdate = new SMPUIUpdateSlotMessage;
+			pUpdate->nSlot = pMsg->nSlot;
+			pUpdate->info = oldSlot;
+			PushMessage( pUpdate );
+		}
 		pClient->SendGamePacket( new CB2SlotInfoPacket( 0, pMsg->nSlot, newSlot ), true );
 	}
 	else
@@ -191,42 +254,57 @@ bool CMPManagerMode::OnLagMessage( SMPUILagMessage *pMsg )
 	}
 
 	const uint32_t dwLaggersBefore = dwLaggers;
-	// Lockstep reports are queued independently of UI pause requests. A report
-	// from before Ctrl+P must not clear the local pause or hide its Resume button.
-	const uint32_t dwOwnPause = nOwnSlot >= 0 && nOwnSlot < slots.size() ? dwUserPausedPlayers & ( 1UL << nOwnSlot ) : 0;
-	// Drops can be processed before an older UI lag report. Only retain players
-	// that are still present and actually required by the lockstep transceiver.
-	const uint32_t dwReportedLaggers =
-			( pMsg->dwLaggingPlayers | dwOwnPause ) & GetPresentMask() & pTransceiver->GetPlayerMask();
+	const uint32_t dwNetworkLaggersBefore = dwNetworkLaggers;
+	const bool bLoadingBefore = bInitialLoadInProgress;
 	if ( bInitialLoadInProgress && !pMsg->bInitialWait )
 	{
 		dwLaggersOld = 0;
 		bInitialLoadInProgress = false;
 	}
-	else if ( dwLaggers == dwReportedLaggers )
+	// Receipt reports and explicit pauses are independent reasons to wait. An
+	// older receipt report must not erase any player's already announced pause.
+	dwNetworkLaggers = pMsg->dwLaggingPlayers;
+	if ( !bInitialLoadInProgress )
 	{
-		if ( dwReportedLaggers == 0 )
-		{
-			ShowWaitWindow( false );
-		}
-		return true;
+		dwNetworkLaggers &= pTransceiver->GetCurrentMissingPlayers();
 	}
-
-	dwLaggers = dwReportedLaggers;
-	NGameX::MatchPacketTrace_Log( IsValid( pTransceiver ) ? pTransceiver->GetCurrentCommonSegment() : -1,
-	                              "STATE",
-	                              "OnLagMessage",
-	                              GetOwnClientID(),
-	                              fmt::format( "initial={} pre_laggers={:08X} post_laggers={:08X}",
-	                                           pMsg->bInitialWait ? 1 : 0,
-	                                           dwLaggersBefore,
-	                                           dwLaggers ) );
-	// Several reports may arrive before AnalyzeLaggers updates dwLaggersOld.
-	ShowWaitWindow( dwLaggers != 0 );
-
+	UpdateLagState();
+	if ( dwLaggersBefore != dwLaggers || dwNetworkLaggersBefore != dwNetworkLaggers ||
+	     bLoadingBefore != bInitialLoadInProgress )
+	{
+		NGameX::MatchPacketTrace_Log( IsValid( pTransceiver ) ? pTransceiver->GetCurrentCommonSegment() : -1,
+		                              "STATE",
+		                              "OnLagMessage",
+		                              GetOwnClientID(),
+		                              fmt::format( "initial={} pre_laggers={:08X} post_laggers={:08X}",
+		                                           pMsg->bInitialWait ? 1 : 0,
+		                                           dwLaggersBefore,
+		                                           dwLaggers ) );
+	}
 	//DebugTrace( "*** LAG STATUS: %x ", pMsg->dwLaggingPlayers );
 
 	return true;
+}
+
+void CMPManagerMode::BroadcastDeparturePackets( const char *szReason )
+{
+	// Repeat the last actual commands before the departing client tears down its peer connections.
+	for ( const CPtr<CNetPacket> &pPacket : pTransceiver->GetDeparturePackets() )
+	{
+		BroadcastGameControlPacket( pPacket );
+	}
+	const int nDropSegment = pTransceiver->GetDepartureSegment();
+	if ( GetMode() == ENM_NIVAL_NET && nDropSegment >= 0 )
+	{
+		// The online lobby stream delivers the tail and its normal transport cutoff in order, even after EndGame.
+		// A survivor can still shorten this cutoff when it independently verifies a reinforcement verdict.
+		NGameX::MatchPacketTrace_Log( pTransceiver->GetCurrentCommonSegment(),
+		                              "TX",
+		                              "CB2DropPlayerAtSegmentPacket",
+		                              GetOwnClientID(),
+		                              fmt::format( "slot={} target_seg={} reason={}", nOwnSlot, nDropSegment, szReason ) );
+		BroadcastGameControlPacket( new CB2DropPlayerAtSegmentPacket( 0, nOwnSlot, nDropSegment ) );
+	}
 }
 
 bool CMPManagerMode::OnLeaveGameMessage( SMPUIMessage *pMsg )
@@ -238,7 +316,11 @@ bool CMPManagerMode::OnLeaveGameMessage( SMPUIMessage *pMsg )
 	                              fmt::format( "running={}", IsGameRunning() ? 1 : 0 ) );
 	if ( IsGameRunning() )
 	{
-		if ( IsGameControlHost() && IsValid( pTransceiver ) )
+		if ( GetMode() == ENM_NIVAL_NET && IsValid( pTransceiver ) && !pTransceiver->HasPlayerDropError() )
+		{
+			BroadcastDeparturePackets( "voluntary_leave" );
+		}
+		else if ( IsGameControlHost() && IsValid( pTransceiver ) )
 		{
 			BroadcastSynchronizedPlayerDrop( nOwnSlot, pTransceiver->GetCurrentCommonSegment(), "control_host_leave" );
 		}
@@ -261,7 +343,7 @@ bool CMPManagerMode::OnInterruptMessage( SMPUIMessage *pMsg )
 
 bool CMPManagerMode::OnPauseMessage( SMPUIMessage *pMsg )
 {
-	if ( !IsGameRunning() || nOwnSlot < 0 || nOwnSlot >= slots.size() )
+	if ( !IsGameRunning() || bInitialLoadInProgress || nOwnSlot < 0 || nOwnSlot >= slots.size() )
 	{
 		return true;
 	}
@@ -269,7 +351,7 @@ bool CMPManagerMode::OnPauseMessage( SMPUIMessage *pMsg )
 	// Only an explicit local pause controls CommandTimeOut; lag reports can
 	// change independently while delayed segment packets are being processed.
 	const bool bPausedNow = ( dwUserPausedPlayers & ( 1UL << nOwnSlot ) ) != 0;
-	if ( !bPausedNow && lags[nOwnSlot].nLagLeft < NGameX::GetMPConsts()->nTimeUserMPLag * 1000 )
+	if ( !bPausedNow && GetRemainingLagTime( nOwnSlot, GameTimer()->GetAbsTime() ) <= GetLagReserveMilliseconds() )
 	{
 		return true;
 	}
@@ -280,15 +362,30 @@ bool CMPManagerMode::OnPauseMessage( SMPUIMessage *pMsg )
 
 void CMPManagerMode::SetUserPause( bool bPauseOn )
 {
+	if ( nOwnSlot < 0 || nOwnSlot >= lags.size() || !IsValid( pTransceiver ) || pTransceiver->IsGameEnded() ||
+	     !IsPlayerPresent( nOwnSlot ) || ( nOwnSlot < playerDrops.size() && playerDrops[nOwnSlot].GetSegment() >= 0 ) )
+	{
+		return;
+	}
+	const uint32_t dwOwnBit = 1UL << nOwnSlot;
+	if ( ( ( dwUserPausedPlayers & dwOwnBit ) != 0 ) == bPauseOn )
+	{
+		return;
+	}
 	const NTimer::STime curTime = GameTimer()->GetAbsTime();
+	AccountLagTime( nOwnSlot, curTime );
 	if ( bPauseOn )
 	{
-		dwUserPausedPlayers |= ( 1UL << nOwnSlot );
+		dwUserPausedPlayers |= dwOwnBit;
 	}
 	else
 	{
-		dwUserPausedPlayers &= ~( 1UL << nOwnSlot );
+		dwUserPausedPlayers &= ~dwOwnBit;
 	}
+	// Only the owner stops producing commands. Remote clients continue through
+	// their normal receipt barrier while displaying the announced pause at once.
+	pTransceiver->CommandTimeOut( bPauseOn );
+	UpdateLagState( true );
 	// Automatic pause expiry must publish the same state change as Resume.
 	pClient->SendGamePacket( new CB2UserPausePacket( 0, bPauseOn ), true );
 	NGameX::MatchPacketTrace_Log(
@@ -298,22 +395,9 @@ void CMPManagerMode::SetUserPause( bool bPauseOn )
 			GetOwnClientID(),
 			fmt::format( "slot={} paused={} user_pause_mask={:08X}", nOwnSlot, bPauseOn ? 1 : 0, dwUserPausedPlayers ) );
 
-	pTransceiver->CommandTimeOut( bPauseOn );
-	if ( !bPauseOn ) // Pause off
-	{
-		dwLaggers &= ~( 1UL << nOwnSlot );
-		int nTimeLeft = lags[nOwnSlot].nLagLeft - ( curTime - lags[nOwnSlot].timeStartLag );
-		lags[nOwnSlot].nLagLeft = (std::max)( nTimeLeft, 0 );
-		lags[nOwnSlot].dwHatedBy = 0;
-		lags[nOwnSlot].timeStartLag = 0;
-	}
-	else // Pause on
-	{
-		dwLaggers |= ( 1UL << nOwnSlot );
-		lags[nOwnSlot].timeStartLag = curTime;
-	}
-
-	ShowWaitWindow( dwLaggers != 0 );
+	// Observers may have spent less time waiting for our input than we paused.
+	// Publish the owner's charged budget so that discrepancy cannot accumulate.
+	PublishLagBudget( nOwnSlot );
 }
 
 bool CMPManagerMode::OnInGameChatMessage( SMPUIInGameChatMessage *pMsg )
@@ -359,7 +443,7 @@ bool CMPManagerMode::OnInGameChatMessage( SMPUIInGameChatMessage *pMsg )
 	std::wstring teamOnly = L"";
 	if ( pMsg->bTeamOnly )
 	{
-		teamOnly = L" (Team)";
+		teamOnly = L"<val MP_CHAT_TEAM_SUFFIX>";
 	}
 
 	std::wstring txt = L"<font size = 16pt outlinesize = 1 outlinecolor = black forcefontsize = 1>" + colorStr +

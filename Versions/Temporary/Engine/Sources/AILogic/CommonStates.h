@@ -12,6 +12,50 @@
 class CAIUnit;
 class CSoldier;
 class CStaticObject;
+class CTurret;
+struct SWarFogUnitInfo;
+
+// Mechanical binoculars add a cone along the selected platform's current simulation facing.
+class CMechUseSpyglassState : public IUnitState, public CStatusUpdatesHelper
+{
+	OBJECT_NOCOPY_METHODS( CMechUseSpyglassState );
+
+	CPtr<CAIUnit> pUnit;
+	CPtr<CTurret> pTurret;
+	CVec2 vPoint2Look = VNULL2;
+	bool bActive = false;
+	bool bStarted = false;
+
+public:
+	int operator&( IBinSaver &saver ) override;
+
+	CMechUseSpyglassState() {}
+
+	CMechUseSpyglassState( CAIUnit *pOwner, const CVec2 &point );
+	void Segment() override;
+	ETryStateInterruptResult TryInterruptState( CAICommand *pCommand ) override;
+	void AddSight( SWarFogUnitInfo *pInfo ) const;
+
+	bool ControlsTurret( const CTurret *pCandidate ) const
+	{
+		return bActive && pTurret.GetPtr() == pCandidate;
+	}
+
+	EUnitStateNames GetName() override
+	{
+		return EUSN_USE_SPYGLASS;
+	}
+
+	bool IsAttackingState() const override
+	{
+		return false;
+	}
+
+	const CVec2 GetPurposePoint() const override
+	{
+		return vPoint2Look;
+	}
+};
 
 class CMechAttackUnitState : public IUnitAttackingState, public CFreeFireManager, public CStandartBehaviour
 {
@@ -70,6 +114,7 @@ protected:
 	bool bAim = {};
 	bool bFinish = {};
 	bool bAllowMove = {};
+	bool bStationaryAutoAttack = false;
 
 	ZEND int operator&( IBinSaver &f ) override
 	{
@@ -96,6 +141,7 @@ protected:
 		f.Add( 21, &bAim );
 		f.Add( 22, &bFinish );
 		f.Add( 23, &bAllowMove );
+		f.Add( 24, &bStationaryAutoAttack );
 		return 0;
 	}
 
@@ -127,11 +173,19 @@ protected:
 	virtual void StartAgain();
 
 public:
-	static IUnitState *Instance( class CAIUnit *pOwner, class CAIUnit *pEnemy, bool bAim, const bool bSwamAttack );
+	static IUnitState *Instance( class CAIUnit *pOwner,
+	                             class CAIUnit *pEnemy,
+	                             bool bAim,
+	                             const bool bSwamAttack,
+	                             bool bStationaryAutoAttack = false );
 
 	CMechAttackUnitState() {}
 
-	CMechAttackUnitState( class CAIUnit *pOwner, class CAIUnit *pEnemy, bool bAim, const bool bSwarmAttack );
+	CMechAttackUnitState( class CAIUnit *pOwner,
+	                      class CAIUnit *pEnemy,
+	                      bool bAim,
+	                      const bool bSwarmAttack,
+	                      bool bStationaryAutoAttack = false );
 
 	void Segment() override;
 
@@ -252,7 +306,7 @@ class CCommonAttackCommonStatObjState : public IUnitAttackingState, public CFree
 {
 	//
 	bool AttackUnits( class CStaticObject *pObj );
-	void AnalyzePosition();
+	void AnalyzePosition( bool bPlanApproach );
 	void AnalyzeShootingObj();
 
 	ZDATA_( CFreeFireManager )

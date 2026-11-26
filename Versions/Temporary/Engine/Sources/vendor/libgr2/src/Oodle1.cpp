@@ -74,6 +74,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <emmintrin.h>
+#include <memory>
 #include <numeric>
 #include <vector>
 
@@ -82,6 +84,56 @@ namespace NGr2
 
 namespace
 {
+
+// The bucket index that replaces most of LastRangeAtOrBelow's work, and its three
+// shape parameters. Left as macros because the lab sweeps them; the defaults are
+// where the sweep flattened out, and the plateau is broad: INDEX_MULT 5 to 7 and
+// INDEX_MAX_BITS 11 or 12 are all within half a per cent of each other.
+#ifndef OODLE1_INDEX_MIN_BITS
+#define OODLE1_INDEX_MIN_BITS 2
+#endif
+#ifndef OODLE1_INDEX_MAX_BITS
+#define OODLE1_INDEX_MAX_BITS 11
+#endif
+#ifndef OODLE1_INDEX_MULT
+#define OODLE1_INDEX_MULT 6
+#endif
+#ifndef OODLE1_INDEX_MIN_ENTRIES
+#define OODLE1_INDEX_MIN_ENTRIES 2
+#endif
+
+constexpr uint32_t INDEX_MIN_BITS = OODLE1_INDEX_MIN_BITS;
+constexpr uint32_t INDEX_MAX_BITS = OODLE1_INDEX_MAX_BITS;
+//! Buckets per range table entry. Higher means shorter walks and a dearer build.
+constexpr size_t INDEX_MULT = OODLE1_INDEX_MULT;
+//! The buffer is sized for the widest index; a window whose table is small uses
+//! only the first 1 << IndexBitsFor( size ) entries of it, so what an index costs
+//! in cache is the width its own table earned, not this.
+constexpr size_t INDEX_CAPACITY = size_t( 1 ) << INDEX_MAX_BITS;
+//! Range tables below this keep the plain binary search. 2 means none do, which is
+//! what measured best: a 4 entry table still comes out ahead with an index, and
+//! every step up from here was slower, up to 15 per cent slower at 200. Indexing
+//! only the large tables - the four literal windows per stage, which are the only
+//! ones that reach 258 entries - throws away half the win, because the small
+//! tables are a third of all searches.
+constexpr size_t INDEX_MIN_ENTRIES = OODLE1_INDEX_MIN_ENTRIES;
+
+//! The narrowest index with INDEX_MULT buckets per range table entry.
+//!
+//! One fixed width cannot serve both ends of the range. Tables run from 2 entries
+//! to 258, and a width chosen for the big ones means building a 1024 entry index
+//! for a 4 entry table, which the profile showed costing more than the search it
+//! replaced. Scaling the width with the table is worth about 1.5 per cent over the
+//! best fixed width.
+inline uint32_t IndexBitsFor( size_t nCount )
+{
+	uint32_t nBits = INDEX_MIN_BITS;
+	while ( nBits < INDEX_MAX_BITS && ( size_t( 1 ) << nBits ) < nCount * INDEX_MULT )
+	{
+		++nBits;
+	}
+	return nBits;
+}
 
 //! The range coder the whole format is built on.
 //!
@@ -101,10 +153,62 @@ public:
 	}
 
 	//! The next value in [0, nMax), left uncommitted so the caller can narrow it.
-	uint32_t Decode( uint32_t nMax );
+	//!
+	//! In the class body, and with the renormalise loop hoisted out of it, so that
+	//! a caller passing a constant nMax can fold the first division away. Every
+	//! symbol in the stream is drawn through CWeightWindow::Decode, which asks for
+	//! 0x4000, and 0x4000 is a power of two, so that division is a shift whenever
+	//! the compiler can see the constant. Out of line it could not: nMax arrived in
+	//! a register and the object file carried two divides per symbol.
+	//!
+	//! The second division stays. Its divisor is this symbol's range, which is
+	//! data, so neither a shift nor a precomputed reciprocal can stand in for it.
+	uint32_t Decode( uint32_t nMax )
+	{
+		if ( m_bFailed || nMax == 0 )
+		{
+			m_bFailed = true;
+			return 0;
+		}
+		// The loop's own condition, tested here so that the loop itself can live
+		// out of line: it runs at most three times and not on every symbol, while
+		// what follows runs on all of them.
+		if ( m_nDenominator <= 0x800000 && !Renormalise() )
+		{
+			return 0;
+		}
+
+		m_nNextDenominator = m_nDenominator / nMax;
+		const uint32_t nValue = m_nNumerator / m_nNextDenominator;
+		return nValue < nMax - 1 ? nValue : nMax - 1;
+	}
 
 	//! Consume [nValue, nValue + nError) of the range Decode was called with.
-	uint32_t Commit( uint32_t nMax, uint32_t nValue, uint32_t nError );
+	//!
+	//! In the class body for the same reason: the comparison against nMax folds
+	//! away when the caller had a constant one.
+	uint32_t Commit( uint32_t nMax, uint32_t nValue, uint32_t nError )
+	{
+		m_nNumerator -= m_nNextDenominator * nValue;
+
+		if ( nValue + nError < nMax )
+		{
+			m_nDenominator = m_nNextDenominator * nError;
+		}
+		else
+		{
+			m_nDenominator -= m_nNextDenominator * nValue;
+		}
+
+		// nError is at least 1 at every call site, so this cannot happen; if it
+		// ever did, the renormalise loop would spin on a denominator that
+		// shifting never grows.
+		if ( m_nDenominator == 0 )
+		{
+			m_bFailed = true;
+		}
+		return nValue;
+	}
 
 	//! The common case: one exact value out of nMax.
 	uint32_t DecodeAndCommit( uint32_t nMax ) { return Commit( nMax, Decode( nMax ), 1 ); }
@@ -112,6 +216,32 @@ public:
 	bool Failed() const { return m_bFailed; }
 
 private:
+	//! Widen the range until it can be divided by nMax without losing it, by
+	//! shifting in bytes. False, with the failure flag set, when the stream ran
+	//! out: a well formed section never gets there, because the padding this was
+	//! handed covers the read ahead.
+	//!
+	//! In the class body, not out of line. Out of line it was a call, and the
+	//! call forced the numerator, the denominator and the stream pointer out to
+	//! memory and back on the two symbols in five that need a byte.
+	bool Renormalise()
+	{
+		while ( m_nDenominator <= 0x800000 )
+		{
+			if ( m_pStream + 1 >= m_pEnd )
+			{
+				m_bFailed = true;
+				return false;
+			}
+			m_nNumerator <<= 8;
+			m_nNumerator |= ( static_cast<uint32_t>( m_pStream[0] ) << 7 ) & 0x80;
+			m_nNumerator |= ( static_cast<uint32_t>( m_pStream[1] ) >> 1 ) & 0x7f;
+			++m_pStream;
+			m_nDenominator <<= 8;
+		}
+		return true;
+	}
+
 	uint32_t m_nNumerator = 0;
 	uint32_t m_nDenominator = 0;
 	uint32_t m_nNextDenominator = 1;
@@ -120,59 +250,117 @@ private:
 	bool m_bFailed = false;
 };
 
-uint32_t CDecoder::Decode( uint32_t nMax )
+//! A vector of uint16_t that holds its first N elements inside itself and only
+//! goes to the heap past that.
+//!
+//! What the weight windows below are built from. A dictionary makes one window
+//! per kilobyte of back reference range plus 71 more, which across the shipped
+//! corpus is about 330 per stage, every one of them filled in its constructor.
+//! With std::vector that was three heap allocations per window, close to a
+//! thousand per stage before a byte was decoded, and 98.6% of the midbit windows
+//! and 83% of the size windows are never drawn from at all.
+//!
+//! N = 8 because of how large the windows actually get. Measured over the 40,978
+//! Oodle1 sections in the three installs: the range table outgrows 8 entries in
+//! 0.6% of midbit windows, 2.1% of size windows, 4.8% of highbit windows and no
+//! lowbit window. The literal windows do grow large, to 257 entries, but there
+//! are only four of them per stage.
+//!
+//! Only what CWeightWindow uses, for a trivially copyable element, which is what
+//! lets growth be a memcpy.
+template <size_t N>
+class CSmallU16Vector
 {
-	if ( m_bFailed || nMax == 0 )
-	{
-		m_bFailed = true;
-		return 0;
-	}
+public:
+	CSmallU16Vector() = default;
 
-	// Renormalise until the denominator is wide enough to divide by nMax without
-	// losing the range. Three bytes at most, since it starts at 0x80.
-	while ( m_nDenominator <= 0x800000 )
+	CSmallU16Vector( const CSmallU16Vector & ) = delete;
+	CSmallU16Vector &operator=( const CSmallU16Vector & ) = delete;
+
+	//! For std::vector<CWeightWindow>, which needs it to compile even though the
+	//! reserve ahead of every emplace_back means it never runs.
+	CSmallU16Vector( CSmallU16Vector &&other ) noexcept
+		: m_nSize( other.m_nSize )
+		, m_nCapacity( other.m_nCapacity )
 	{
-		if ( m_pStream + 1 >= m_pEnd )
+		if ( other.IsInline() )
 		{
-			// Ran out of stream. A well formed section never gets here, because
-			// the padding this was handed covers the read ahead.
-			m_bFailed = true;
-			return 0;
+			memcpy( m_Inline, other.m_Inline, sizeof( m_Inline ) );
 		}
-		m_nNumerator <<= 8;
-		m_nNumerator |= ( static_cast<uint32_t>( m_pStream[0] ) << 7 ) & 0x80;
-		m_nNumerator |= ( static_cast<uint32_t>( m_pStream[1] ) >> 1 ) & 0x7f;
-		++m_pStream;
-		m_nDenominator <<= 8;
+		else
+		{
+			m_pData = other.m_pData;
+			other.m_pData = other.m_Inline;
+			other.m_nCapacity = N;
+		}
+		other.m_nSize = 0;
 	}
 
-	m_nNextDenominator = m_nDenominator / nMax;
-	const uint32_t nValue = m_nNumerator / m_nNextDenominator;
-	return nValue < nMax - 1 ? nValue : nMax - 1;
-}
+	CSmallU16Vector &operator=( CSmallU16Vector && ) = delete;
 
-uint32_t CDecoder::Commit( uint32_t nMax, uint32_t nValue, uint32_t nError )
-{
-	m_nNumerator -= m_nNextDenominator * nValue;
-
-	if ( nValue + nError < nMax )
+	~CSmallU16Vector()
 	{
-		m_nDenominator = m_nNextDenominator * nError;
-	}
-	else
-	{
-		m_nDenominator -= m_nNextDenominator * nValue;
+		if ( !IsInline() )
+		{
+			delete[] m_pData;
+		}
 	}
 
-	// nError is at least 1 at every call site, so this cannot happen; if it ever
-	// did, the renormalise loop above would spin on a denominator that shifting
-	// never grows.
-	if ( m_nDenominator == 0 )
+	size_t size() const { return m_nSize; }
+	uint16_t *data() { return m_pData; }
+	const uint16_t *data() const { return m_pData; }
+	uint16_t *begin() { return m_pData; }
+	uint16_t *end() { return m_pData + m_nSize; }
+	uint16_t &operator[]( size_t i ) { return m_pData[i]; }
+	const uint16_t &operator[]( size_t i ) const { return m_pData[i]; }
+	uint16_t &back() { return m_pData[m_nSize - 1]; }
+
+	void push_back( uint16_t nValue )
 	{
-		m_bFailed = true;
+		if ( m_nSize == m_nCapacity )
+		{
+			Grow( m_nSize + 1 );
+		}
+		m_pData[m_nSize++] = nValue;
 	}
-	return nValue;
-}
+
+	void pop_back() { --m_nSize; }
+
+	//! New elements are zero, as std::vector's would be.
+	void resize( size_t nSize )
+	{
+		if ( nSize > m_nCapacity )
+		{
+			Grow( nSize );
+		}
+		if ( nSize > m_nSize )
+		{
+			memset( m_pData + m_nSize, 0, ( nSize - m_nSize ) * sizeof( uint16_t ) );
+		}
+		m_nSize = nSize;
+	}
+
+private:
+	bool IsInline() const { return m_pData == m_Inline; }
+
+	void Grow( size_t nAtLeast )
+	{
+		const size_t nCapacity = std::max( nAtLeast, 2 * m_nCapacity );
+		uint16_t *pData = new uint16_t[nCapacity];
+		memcpy( pData, m_pData, m_nSize * sizeof( uint16_t ) );
+		if ( !IsInline() )
+		{
+			delete[] m_pData;
+		}
+		m_pData = pData;
+		m_nCapacity = nCapacity;
+	}
+
+	uint16_t m_Inline[N];
+	uint16_t *m_pData = m_Inline;
+	size_t m_nSize = 0;
+	size_t m_nCapacity = N;
+};
 
 //! An adaptive table of values, weighted by how often each has been seen.
 //!
@@ -205,11 +393,34 @@ public:
 
 private:
 	void RebuildRanges();
+	void RebuildIndex();
 	void RebuildWeights();
 
-	std::vector<uint16_t> m_Ranges;
-	std::vector<uint16_t> m_Values;
-	std::vector<uint16_t> m_Weights;
+	// Inline rather than std::vector; CSmallU16Vector says why, and why 8.
+	CSmallU16Vector<8> m_Ranges;
+	CSmallU16Vector<8> m_Values;
+	CSmallU16Vector<8> m_Weights;
+	//! One slot number per bucket of the coder's value space: the answer
+	//! LastRangeAtOrBelow would give for the lowest value in that bucket, which is a
+	//! lower bound on the answer for every value in it. m_nIndexShift says how wide
+	//! the buckets are, and only the first 0x4000 >> m_nIndexShift entries are live.
+	//!
+	//! Allocated on this window's first range rebuild and null before it, which is
+	//! also what keeps the memory down: a dictionary builds about 330 windows per
+	//! stage, but 98.6 per cent of the midbit windows and 83 per cent of the size
+	//! windows are never drawn from, and a window that is never drawn from never
+	//! rebuilds its ranges and so never allocates. Measured peak RSS over the corpus
+	//! barely moves.
+	//!
+	//! Rebuilt by, and only by, RebuildRanges. That is worth stating because
+	//! CWeightWindow::Decode pushes to m_Weights and m_Values on a new value without
+	//! rebuilding anything, which grows the window but NOT m_Ranges, so the index
+	//! cannot go stale behind it. If m_Ranges ever acquires a second writer, this
+	//! has to be rebuilt there too.
+	std::unique_ptr<uint16_t[]> m_Index;
+	//! What to shift a decoded value by to get its bucket, kept rather than the bit
+	//! count so the hot path does not have to subtract.
+	uint32_t m_nIndexShift = 14;
 	uint32_t m_nWeightTotal = 4;
 	uint32_t m_nCountCap = 0;
 	uint32_t m_nThreshIncrease = 4;
@@ -252,6 +463,8 @@ void CWeightWindow::RebuildRanges()
 	}
 	m_Ranges.push_back( 0x4000 );
 
+	RebuildIndex();
+
 	if ( m_nThreshIncrease > m_nThreshIncreaseCap / 2 )
 	{
 		m_nThreshRangeRebuild = m_nWeightTotal + m_nThreshIncreaseCap;
@@ -260,6 +473,94 @@ void CWeightWindow::RebuildRanges()
 	{
 		m_nThreshIncrease *= 2;
 		m_nThreshRangeRebuild = m_nWeightTotal + m_nThreshIncrease;
+	}
+}
+
+//! Fill the bucket index from the range table just built.
+//!
+//! Bucket b holds the answer the search would give for b's lowest value, which is
+//! the last slot whose range is at or below it. Slot i qualifies for every bucket
+//! from the first one whose base is at or above m_Ranges[i] upwards, so scattering
+//! i there in increasing i and then running a maximum forwards produces exactly
+//! that, and leaves the LAST slot of a run of equal ranges in place, which is the
+//! duplicate rule the search follows.
+//!
+//! This is the half of the work that is not free. It runs once per range rebuild,
+//! which is once per 83 searches, and the first version of it - a nested loop that
+//! filled each slot's run of buckets directly - was about a tenth of Draw in the
+//! profile and raised the branch miss count by 30 million, because the inner trip
+//! count is how wide a slot is and that follows the weights. Scatter, then forward
+//! fill in SSE2, has no data dependent branch in it at all.
+void CWeightWindow::RebuildIndex()
+{
+	const size_t nCount = m_Ranges.size();
+	if ( nCount < INDEX_MIN_ENTRIES )
+	{
+		// Also releases a buffer a window that shrank back below the threshold no
+		// longer needs. Shrinking that far is rare enough not to churn.
+		m_Index.reset();
+		return;
+	}
+	if ( !m_Index )
+	{
+		// Eight past the bucket count: one for the scatter below, which can address
+		// the bucket after the last, and the rest so the vector fill can round up.
+		m_Index.reset( new uint16_t[INDEX_CAPACITY + 8] );
+	}
+
+	const uint32_t nShift = 14u - IndexBitsFor( nCount );
+	m_nIndexShift = nShift;
+	const size_t nBucketWidth = size_t( 1 ) << nShift;
+	const size_t nBuckets = size_t( 0x4000 ) >> nShift;
+
+	uint16_t *const pIndex = m_Index.get();
+	const uint16_t *const pRanges = m_Ranges.data();
+
+	// Eight past the buckets in use, not one: the vector fill below works in eights
+	// and the narrowest index has only four buckets, so it can touch seven entries
+	// beyond them. No search ever reads those, but leaving them uninitialised would
+	// still be a read of indeterminate values.
+	memset( pIndex, 0, ( nBuckets + 8 ) * sizeof( uint16_t ) );
+
+	// Slot 0 is skipped because m_Ranges[0] is always 0, so its bucket is 0 and the
+	// memset already put 0 there.
+	for ( size_t i = 1; i + 1 < nCount; ++i )
+	{
+		// The first bucket whose base is at or above this slot's range. Equal ranges
+		// land on the same bucket and the later slot wins, which is the duplicate
+		// rule. This can come out as nBuckets itself, when a slot starts exactly at
+		// 0x4000 because every weight after it rounded to zero width; the buffer has
+		// room for that write and the fill below stops short of it, so the value is
+		// discarded, which is right - a slot starting at 0x4000 is never an answer.
+		const size_t nBucket = ( size_t( pRanges[i] ) + nBucketWidth - 1 ) >> nShift;
+		pIndex[nBucket] = static_cast<uint16_t>( i );
+	}
+
+	// The forward fill, eight buckets at a time. SSE2 rather than a scalar loop
+	// because the scalar one is a maximum chained through 1024 iterations, and that
+	// chain was visible in the profile. Within a vector the chain is three shifts
+	// and maxima regardless of width, so only the carry between vectors stays
+	// serial, and there are 128 of those instead of 1024.
+	//
+	// SSE2 needs no runtime check: it is part of x86-64. Signed compares are fine
+	// here even though these are slot numbers, because a range table never exceeds
+	// 258 entries and 258 is a positive int16.
+	const size_t nFill = nBuckets < 8 ? 8 : nBuckets;
+	__m128i vRun = _mm_setzero_si128();
+	for ( size_t nBucket = 0; nBucket < nFill; nBucket += 8 )
+	{
+		__m128i v = _mm_loadu_si128( reinterpret_cast<const __m128i *>( pIndex + nBucket ) );
+		// Prefix maximum inside the vector: lane j ends up holding the maximum over
+		// lanes 0..j. _mm_slli_si128 shifts towards the higher lanes, so nothing
+		// flows backwards and a bucket can only inherit from buckets below it.
+		v = _mm_max_epi16( v, _mm_slli_si128( v, 2 ) );
+		v = _mm_max_epi16( v, _mm_slli_si128( v, 4 ) );
+		v = _mm_max_epi16( v, _mm_slli_si128( v, 8 ) );
+		v = _mm_max_epi16( v, vRun );
+		_mm_storeu_si128( reinterpret_cast<__m128i *>( pIndex + nBucket ), v );
+		// The carry into the next eight: lane 7 broadcast to all lanes.
+		const __m128i vTop = _mm_shufflehi_epi16( v, 0xff );
+		vRun = _mm_unpackhi_epi64( vTop, vTop );
 	}
 }
 
@@ -300,6 +601,62 @@ void CWeightWindow::RebuildWeights()
 	}
 }
 
+//! The index of the last range at or below nValue, which is what upper_bound
+//! minus one gives.
+//!
+//! Branchless on purpose. This is the hottest line in the decoder: on a map that
+//! instantiates every model in the database it was 15 per cent of the whole map
+//! load, and what costs is not the comparisons but branching on them. The value
+//! comes out of a range coder, so which half of the table it lands in is
+//! unpredictable by construction and a textbook binary search mispredicts at
+//! nearly every step. Written this way the comparison feeds a conditional move
+//! and the pipeline never has to guess.
+//!
+//! Semantics are exactly std::upper_bound( begin, end, nValue ) - 1, duplicates
+//! included: where several ranges share a value, because a weight was small
+//! enough to round to a zero width slot, this lands on the last of them, which is
+//! what keeps the width handed to Commit non-zero.
+//!
+//! nCount must be at least one and pRanges[0] is always 0, so there is always an
+//! element at or below the value and the result is never before the start.
+inline size_t LastRangeAtOrBelow( const uint16_t *pRanges, size_t nCount, uint16_t nValue )
+{
+	size_t nBase = 0;
+	while ( nCount > 1 )
+	{
+		const size_t nHalf = nCount / 2;
+		nBase += pRanges[nBase + nHalf] <= nValue ? nHalf : 0;
+		nCount -= nHalf;
+	}
+	return nBase;
+}
+
+//! The same answer as LastRangeAtOrBelow, reached from the bucket index.
+//!
+//! pIndex[bucket] is the answer for the bottom of nValue's bucket, so it is at or
+//! below the answer for nValue and its range is at or below nValue. Walking forward
+//! while the NEXT range is still at or below nValue therefore lands on the same
+//! slot, duplicates included, because a run of equal ranges keeps satisfying the
+//! condition until its last member. The walk is bounded by the 0x4000 sentinel,
+//! which no decoded value reaches, so it stays in bounds without a count.
+//!
+//! It stays a walk. A fixed width branch free residual of 2 to 4 cmov-ed probes
+//! was tried here, to kill the exit branch outright, and was 9 to 13 per cent
+//! slower in every shape measured even though it did cut the branch miss count by
+//! a further 4 million. With INDEX_MULT buckets to the slot the walk usually takes
+//! no step at all, so what it costs is one well predicted not-taken branch, and
+//! unconditional probes cost more than that.
+inline size_t RangeFromIndex( const uint16_t *pRanges, const uint16_t *pIndex, uint32_t nShift,
+                              uint16_t nValue )
+{
+	size_t nAt = pIndex[nValue >> nShift];
+	while ( pRanges[nAt + 1] <= nValue )
+	{
+		++nAt;
+	}
+	return nAt;
+}
+
 CWeightWindow::SResult CWeightWindow::Decode( CDecoder &decoder )
 {
 	SResult result;
@@ -314,14 +671,22 @@ CWeightWindow::SResult CWeightWindow::Decode( CDecoder &decoder )
 	}
 
 	const uint32_t nValue = decoder.Decode( 0x4000 );
-	// upper_bound then step back gives the range containing nValue. It never
-	// returns end(), because the last range is 0x4000 and Decode caps at 0x3fff,
-	// and stepping back past equal entries is what keeps the width below non-zero.
-	const auto it = std::upper_bound( m_Ranges.begin(), m_Ranges.end(),
-	                                  static_cast<uint16_t>( nValue ) ) - 1;
-	decoder.Commit( 0x4000, *it, static_cast<uint32_t>( *std::next( it ) ) - *it );
+	// The range containing nValue. The index is never the last entry, because
+	// that one is 0x4000 and Decode caps at 0x3fff, so reading the entry after it
+	// for the upper edge is always in bounds.
+	// Through the bucket index once this window has rebuilt its ranges at least
+	// once, which turns a search of up to eight dependent steps into one indexed
+	// load and usually no step at all. Before that first rebuild there is no index
+	// yet and the table has two entries, so the plain search costs one step.
+	const size_t nIndex =
+		m_Index ? RangeFromIndex( m_Ranges.data(), m_Index.get(), m_nIndexShift,
+		                          static_cast<uint16_t>( nValue ) )
+		        : LastRangeAtOrBelow( m_Ranges.data(), m_Ranges.size(),
+		                              static_cast<uint16_t>( nValue ) );
+	decoder.Commit( 0x4000,
+	                m_Ranges[nIndex],
+	                static_cast<uint32_t>( m_Ranges[nIndex + 1] ) - m_Ranges[nIndex] );
 
-	const size_t nIndex = static_cast<size_t>( std::distance( m_Ranges.begin(), it ) );
 	++m_Weights[nIndex];
 	++m_nWeightTotal;
 
@@ -380,6 +745,8 @@ struct SParameters
 
 constexpr uint32_t PARAMETERS_SIZE = 12;
 constexpr uint32_t STAGE_COUNT = 3;
+//! 64 length windows indexed by the previous length, plus the one for 64 itself.
+constexpr uint32_t SIZE_WINDOW_COUNT = 65;
 
 //! Read one parameter block. Packed as two little-endian words and four bytes:
 //! 9 and 23 bits, then 9, 10 unused and 13 bits.
@@ -416,6 +783,22 @@ private:
 	//! Ask a window for a value, decoding it raw if the window has not seen it.
 	static uint32_t Draw( CWeightWindow &window, CDecoder &decoder, uint32_t nRawMax );
 
+	//! The two large window groups, built on first use. Everything a dictionary
+	//! decodes goes through one of these, so the test is on the hot path and the
+	//! making of the window is not.
+	CWeightWindow &SizeWindow( uint32_t nIndex )
+	{
+		CWeightWindow *pWindow = m_SizeWindows[nIndex];
+		return pWindow != nullptr ? *pWindow : MakeSizeWindow( nIndex );
+	}
+	CWeightWindow &MidbitWindow( uint32_t nIndex )
+	{
+		CWeightWindow *pWindow = m_MidbitWindows[nIndex];
+		return pWindow != nullptr ? *pWindow : MakeMidbitWindow( nIndex );
+	}
+	CWeightWindow &MakeSizeWindow( uint32_t nIndex );
+	CWeightWindow &MakeMidbitWindow( uint32_t nIndex );
+
 	uint32_t m_nDecodedSize = 0;
 	uint32_t m_nBackrefSize = 0;
 
@@ -427,9 +810,27 @@ private:
 
 	CWeightWindow m_LowbitWindow;
 	CWeightWindow m_HighbitWindow;
-	std::vector<CWeightWindow> m_MidbitWindows;
 	std::vector<CWeightWindow> m_DecodedWindows;
-	std::vector<CWeightWindow> m_SizeWindows;
+
+	//! The windows nobody may ever draw from, made on demand.
+	//!
+	//! A dictionary could use 65 size windows and one midbit window per kilobyte
+	//! of back reference range, which across the corpus is 258 of them, and it
+	//! builds three dictionaries per section against a median section of 5.7 KB.
+	//! Counted over the corpus, 4,165,326 windows were built and 211,580 were ever
+	//! drawn from: 5.1%. Filling the rest cost a constructor each and, worse, wrote
+	//! 47 KB of window state per stage that nothing then read.
+	//!
+	//! So these two groups are tables of pointers that start empty. The pool is
+	//! reserved to the largest number of windows the two groups can need, which is
+	//! what lets the pointers stay valid: nothing is ever erased and emplace_back
+	//! cannot reallocate. The reservation itself is only an allocation; the pages
+	//! are touched as windows are made.
+	std::vector<CWeightWindow> m_Pool;
+	std::vector<CWeightWindow *> m_MidbitWindows;
+	CWeightWindow *m_SizeWindows[SIZE_WINDOW_COUNT] = { nullptr };
+	//! Kept so that a size window made later gets the cap the eager one had.
+	uint8_t m_nSizesCount[4] = { 0, 0, 0, 0 };
 };
 
 CDictionary::CDictionary( const SParameters &params )
@@ -441,32 +842,44 @@ CDictionary::CDictionary( const SParameters &params )
 	, m_LowbitWindow( m_nLowbitValueMax - 1, m_nLowbitValueMax )
 	, m_HighbitWindow( m_nHighbitValueMax - 1, params.nHighbitCount + 1 )
 {
-	m_MidbitWindows.reserve( m_nHighbitValueMax );
-	for ( uint32_t i = 0; i < m_nHighbitValueMax; ++i )
-	{
-		m_MidbitWindows.emplace_back( m_nMidbitValueMax - 1, m_nMidbitValueMax );
-	}
+	// The midbit and size windows are made on first use; see the pool. All that
+	// happens here is the empty pointer table and the reservation.
+	m_MidbitWindows.assign( m_nHighbitValueMax, nullptr );
+	m_Pool.reserve( m_nHighbitValueMax + SIZE_WINDOW_COUNT );
+	memcpy( m_nSizesCount, params.nSizesCount, sizeof( m_nSizesCount ) );
 
 	// Four literal windows, one per output offset modulo 4. Structure data is full
 	// of four byte fields whose bytes have very different distributions, and this
-	// is how the codec exploits that.
+	// is how the codec exploits that. Eager: every one of them is drawn from by any
+	// section longer than four bytes.
 	m_DecodedWindows.reserve( 4 );
 	for ( uint32_t i = 0; i < 4; ++i )
 	{
 		m_DecodedWindows.emplace_back( m_nDecodedValueMax - 1, params.nDecodedCount );
 	}
+}
 
-	// 65 length windows, indexed by the previous length, so that a run of similar
-	// lengths is nearly free. The caps come in blocks of 16, longest first.
-	m_SizeWindows.reserve( 65 );
-	for ( uint32_t i = 0; i < 4; ++i )
-	{
-		for ( uint32_t j = 0; j < 16; ++j )
-		{
-			m_SizeWindows.emplace_back( 64, params.nSizesCount[3 - i] );
-		}
-	}
-	m_SizeWindows.emplace_back( 64, params.nSizesCount[0] );
+//! One of the 65 length windows, indexed by the previous length, so that a run of
+//! similar lengths is nearly free. The caps come in blocks of 16, longest first,
+//! and the 65th shares the first block's.
+//!
+//! The constructor turns nMaxValue and nCountCap into the rebuild schedule the
+//! window will follow for the rest of the stage, so these two numbers have to be
+//! the ones the eager loop passed for this index, not approximations of them.
+CWeightWindow &CDictionary::MakeSizeWindow( uint32_t nIndex )
+{
+	const uint32_t nCap = m_nSizesCount[nIndex < 64 ? 3 - nIndex / 16 : 0];
+	m_Pool.emplace_back( 64u, nCap );
+	m_SizeWindows[nIndex] = &m_Pool.back();
+	return m_Pool.back();
+}
+
+//! One of the midbit windows, one per kilobyte of back reference range.
+CWeightWindow &CDictionary::MakeMidbitWindow( uint32_t nIndex )
+{
+	m_Pool.emplace_back( m_nMidbitValueMax - 1, m_nMidbitValueMax );
+	m_MidbitWindows[nIndex] = &m_Pool.back();
+	return m_Pool.back();
 }
 
 uint32_t CDictionary::Draw( CWeightWindow &window, CDecoder &decoder, uint32_t nRawMax )
@@ -485,7 +898,7 @@ uint32_t CDictionary::Draw( CWeightWindow &window, CDecoder &decoder, uint32_t n
 uint32_t CDictionary::DecodeBlock( CDecoder &decoder, uint8_t *pOut, uint32_t nBehind,
                                    uint32_t nRoom, uint32_t nOffsetInOutput )
 {
-	m_nBackrefSize = Draw( m_SizeWindows[m_nBackrefSize], decoder, 65 );
+	m_nBackrefSize = Draw( SizeWindow( m_nBackrefSize ), decoder, 65 );
 	if ( decoder.Failed() || m_nBackrefSize > 64 )
 	{
 		return 0;
@@ -520,7 +933,7 @@ uint32_t CDictionary::DecodeBlock( CDecoder &decoder, uint8_t *pOut, uint32_t nB
 		return 0;
 	}
 	const uint32_t nMid =
-		Draw( m_MidbitWindows[nHigh], decoder, std::min( nRange / 4 + 1, 256u ) );
+		Draw( MidbitWindow( nHigh ), decoder, std::min( nRange / 4 + 1, 256u ) );
 
 	const uint32_t nOffset = ( nHigh << 10 ) + ( nMid << 2 ) + nLow + 1u;
 	if ( decoder.Failed() || nLength > nRoom || nOffset > nBehind || nOffset == 0 )
@@ -534,6 +947,20 @@ uint32_t CDictionary::DecodeBlock( CDecoder &decoder, uint8_t *pOut, uint32_t nB
 
 	// An overlapping run, copied in chunks of exactly nOffset so that no single
 	// copy overlaps itself. This is what makes a two byte offset fill 512 bytes.
+	//
+	// The non-overlapping case first, which is most of them: lengths are small,
+	// 70 per cent at 8 bytes or under, while offsets spread to 262,144. When the
+	// offset is at least the length the chunking is a no-op, and the division and
+	// the modulo that drive it can be skipped entirely. It is the same bytes
+	// either way: nOffset > nLength gives nRepeat 0 and nRemain nLength, one copy
+	// of nLength, and nOffset == nLength gives nRepeat 1 and nRemain 0, one copy
+	// of nOffset, which is the same copy.
+	if ( nOffset >= nLength )
+	{
+		memcpy( pOut, pOut - nOffset, nLength );
+		return nLength;
+	}
+
 	const uint32_t nRepeat = nLength / nOffset;
 	const uint32_t nRemain = nLength % nOffset;
 	for ( uint32_t i = 0; i < nRepeat; ++i )
@@ -587,6 +1014,18 @@ bool Oodle1Decompress( const uint8_t *pCompressed, uint32_t nCompressedSize, uin
 	uint32_t nAt = 0;
 	for ( uint32_t i = 0; i < STAGE_COUNT; ++i )
 	{
+		// An empty stage needs no models. A dictionary is hundreds of weight
+		// windows, and most stages are empty: across the 4,246 sections of the
+		// shipped loose GR2 files, stage 1 decodes nothing in every single one and
+		// stage 2 in 61% of them, so 6,863 of the 12,738 dictionaries built were
+		// built for a stage with no bytes in it. The test is the loop's own
+		// condition, and construction has no effect on the stream, so skipping it
+		// decodes the same bytes.
+		if ( nAt >= nStops[i] )
+		{
+			continue;
+		}
+
 		CDictionary dictionary( params[i] );
 
 		while ( nAt < nStops[i] )

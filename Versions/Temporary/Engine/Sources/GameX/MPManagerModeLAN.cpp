@@ -6,10 +6,12 @@
 #include "InterfaceState.h"
 #include "Misc/StrProc.h"
 #include "Misc/Time64.h"
+#include "MPConnectionSettings.h"
 #include "MPLANTest.h"
 #include "MPManagerModeLAN.hpp"
 #include "MPPacketTraceLog.h"
 #include "MPTransceiver.h"
+#include "MultiplayerTestNet.h"
 #include "Server_Client_Common/ChatPackets.h"
 #include "Server_Client_Common/CommonPackets.h"
 #include "Server_Client_Common/GamePackets.h"
@@ -81,11 +83,20 @@ REGISTER_SAVELOAD_CLASS( GAMEX, 0x19256441, CRequestLANPasswordPacket );
 CMPManagerModeLAN::CMPManagerModeLAN()
 	: wGameUniqueID( 0 )
 	, eCurrentState( EGS_NOT_IN_GAME )
+	, bDriverFailureReported( false )
 {
-	pLANClient = CLANClient::Create( NGlobal::GetVar( "NetGameVersion", 1 ), LAN_PORT, LAN_TIMEOUT_SEC );
+	// LAN uses the same protocol version as the online client, but its own discovery port.
+	pLANClient = CLANClient::Create(
+			NGameX::GetMPGameVersion( NGameX::GetMPConsts() ), LAN_PORT, LAN_TIMEOUT_SEC, &szDriverError );
 	if ( !pLANClient )
 	{
-		OnCriticalNetworkError( InterfaceState()->GetTextEntry( "T_NET_DRIVER_CRITICAL_ERROR" ) );
+		// The error is not reported from here. This runs inside the LAN button's
+		// handler, which queues the game list screen right after constructing
+		// this mode, so the error's "back to the multiplayer menu" commands would
+		// run first and the list would be pushed on top of them, waiting for a
+		// game list nobody sends. Segment reports it instead, once that screen is
+		// up; until then an empty client keeps the base Segment working.
+		pClient = new CEmptyServerClient;
 		return;
 	}
 	pClient = pLANClient;
@@ -124,12 +135,20 @@ bool CMPManagerModeLAN::Segment()
 		}
 	}
 
+	// A screen steps this, so by now the screen the LAN button queued is up and
+	// the error's commands land after it. See the constructor.
+	if ( !pLANClient && !bDriverFailureReported )
+	{
+		ReportDriverFailure();
+	}
+
 	return CMPManagerMode::Segment();
 }
 
 void CMPManagerModeLAN::UpdateGameList()
 {
-	if ( eCurrentState != EGS_NOT_IN_GAME )
+	// No driver means no games. The failure is reported from Segment.
+	if ( eCurrentState != EGS_NOT_IN_GAME || !pLANClient )
 	{
 		return;
 	}
@@ -354,6 +373,29 @@ void CMPManagerModeLAN::OnSetMySlotNumber()
 
 void CMPManagerModeLAN::TryToCreateGame()
 {
+	// A client that had to take a spare port cannot host: other instances look
+	// for games on LAN_PORT only. The instance holding it may have quit since,
+	// so ask for the port again before giving up.
+	if ( !pLANClient->IsOnGamePort() )
+	{
+		StartNewLANDriver();
+		if ( !pLANClient )
+		{
+			ReportDriverFailure();
+			return;
+		}
+	}
+	if ( !pLANClient->IsOnGamePort() )
+	{
+		// The game room's own failure path: back to the game list, with a message box
+		SMPUIGameRoomInitMessage *pFailMsg = new SMPUIGameRoomInitMessage( SMPUIGameRoomInitMessage::ERR_CONNECT_FAILED );
+		pFailMsg->szDetail = fmt::format( "Cannot host: {}. Another game on this computer holds the port, so this one "
+		                                  "can join games but not host one.",
+		                                  pLANClient->GetGamePortError() );
+		PushMessage( pFailMsg );
+		return;
+	}
+
 	eCurrentState = EGS_HOST;
 	pLANClient->StartGame();
 	CompileAndSendLANServerInfo();
@@ -388,7 +430,7 @@ void CMPManagerModeLAN::EndGame()
 	StartNewLANDriver();
 	if ( !pLANClient )
 	{
-		OnCriticalNetworkError( InterfaceState()->GetTextEntry( "T_NET_DRIVER_CRITICAL_ERROR" ) );
+		ReportDriverFailure();
 		return;
 	}
 	if ( eCurrentState == EGS_GAME_STARTED )
@@ -403,8 +445,26 @@ void CMPManagerModeLAN::StartNewLANDriver()
 {
 	pLANClient = 0;
 	pClient = 0;
-	pLANClient = CLANClient::Create( NGlobal::GetVar( "NetGameVersion", 1 ), LAN_PORT, LAN_TIMEOUT_SEC );
+	pLANClient = CLANClient::Create(
+			NGameX::GetMPGameVersion( NGameX::GetMPConsts() ), LAN_PORT, LAN_TIMEOUT_SEC, &szDriverError );
 	pClient = pLANClient;
+	// A new driver is a new chance to fail, and a failure of this one is reported anew.
+	bDriverFailureReported = false;
+}
+
+void CMPManagerModeLAN::ReportDriverFailure()
+{
+	bDriverFailureReported = true;
+	// The generic text says that the network failed; the detail says which call,
+	// on which port, and the system's own error, which is what can be acted on.
+	// <br> is how UI text breaks lines; the detail itself holds no markup.
+	std::wstring wszMessage = InterfaceState()->GetTextEntry( "T_NET_DRIVER_CRITICAL_ERROR" );
+	if ( !szDriverError.empty() )
+	{
+		wszMessage += L"<br>" + NStr::ToUnicode( szDriverError );
+	}
+	// Leaves pClient an empty client, so Segment keeps working without a driver.
+	OnCriticalNetworkError( wszMessage );
 }
 
 void CMPManagerModeLAN::CompileAndSendLANServerInfo()
@@ -445,7 +505,7 @@ void CMPManagerModeLAN::OnLeaveGame()
 	StartNewLANDriver();
 	if ( !pLANClient )
 	{
-		OnCriticalNetworkError( InterfaceState()->GetTextEntry( "T_NET_DRIVER_CRITICAL_ERROR" ) );
+		ReportDriverFailure();
 		return;
 	}
 }

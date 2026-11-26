@@ -4,12 +4,15 @@
 #include "Misc/HashFuncs.h"
 #include "System/det_map.h"
 
+#include "AILogic_export.h"
+
 #include <cstdint>
 
 namespace NDb
 {
 enum EDesignUnitType : int;
 struct SUnitTypePriority;
+struct SAIPropertyConsts;
 } // namespace NDb
 
 struct SConsts : public SAIConsts
@@ -71,8 +74,8 @@ public:
 
 	static const int BIG_PATH_SHIFT;
 
-	// starting sizes of vectors
-	static const int AI_START_VECTOR_SIZE;
+	// Starting size shared by the list templates, including callers outside the AILogic DLL.
+	AILOGIC_EXPORT static const int AI_START_VECTOR_SIZE;
 
 	//
 	// максимальное асстояние для того, чтобы юниты были в одной "простой" группе
@@ -453,7 +456,9 @@ public:
 	static NTimer::STime INFANTRY_FULL_HEAL_TIME;
 	static NTimer::STime STORAGE_CAPTURE_TIME;
 	//
-	static void Load();
+	AILOGIC_EXPORT static void Load( const NDb::SAIPropertyConsts *pProperties = nullptr );
+	AILOGIC_EXPORT static bool UsesPropertyConsts();
+	AILOGIC_EXPORT static void GetEffectivePropertyConsts( NDb::SAIPropertyConsts *pProperties );
 	//
 	static det_map<NDb::EDesignUnitType, int, SEnumHash> PRIORITIES;
 

@@ -65,7 +65,6 @@ void CStatistics::UnitKilled( const int nPlayer,
 	const int nOldLevel = pScenarioTracker->GetReinforcementXPLevel( nPlayer, eKillerType );
 	const int nOldLeaderLevel = pScenarioTracker->GetLeaderLevel( nPlayer, eKillerType );
 
-	const NDb::SUnitStatsModifier *pOldLeaderBonus = pScenarioTracker->GetLeaderModifier( nPlayer, eKillerType );
 	IAIScenarioTracker::SKillInfo info;
 	info.nPlayer = nPlayer;
 	// NDb::EDBUnitRPGType eUnitType;
@@ -83,8 +82,18 @@ void CStatistics::UnitKilled( const int nPlayer,
 
 	if ( pScenarioTracker->RegisterUnitKill( info ) )
 	{
+		// XP overflow can advance other reinforcement categories too. Donated units track each owner's
+		// category independently and only replace their retained bonuses after a later level increase.
+		for ( CGlobalIter iter( theDipl.GetNParty( nPlayer ), EDI_FRIEND ); !iter.IsFinished(); iter.Iterate() )
+		{
+			CAIUnit *pUnit = *iter;
+			if ( pUnit->GetPlayer() == nPlayer && pUnit->HasTransferredExperience() )
+			{
+				pUnit->UpdateTransferredExperience();
+			}
+		}
 		// Level up
-		CDBPtr<NDb::SUnitStatsModifier> pOldBonus, pNewBonus;
+		CDBPtr<NDb::SUnitStatsModifier> pNewBonus;
 		const int nNewLevel = pScenarioTracker->GetReinforcementXPLevel( nPlayer, eKillerType );
 		const int nNewLeaderLevel = pScenarioTracker->GetLeaderLevel( nPlayer, eKillerType );
 		const int nOldAbilityLevel = ( nOldLeaderLevel < 0 ) ? 0 : (std::min)( nOldLevel, nOldLeaderLevel );
@@ -100,13 +109,7 @@ void CStatistics::UnitKilled( const int nPlayer,
 
 			if ( pLevels->eDBType == eKillerType )
 			{
-				int nXPLevel = (std::min<int>)( pLevels->levels.size() - 1, nOldLevel );
-				if ( nXPLevel >= 0 )
-				{
-					pOldBonus = pLevels->levels[nXPLevel].pStatsBonus;
-				}
-
-				nXPLevel = (std::min<int>)( pLevels->levels.size() - 1, nNewLevel );
+				const int nXPLevel = (std::min<int>)( pLevels->levels.size() - 1, nNewLevel );
 				if ( nXPLevel >= 0 )
 				{
 					pNewBonus = pLevels->levels[nXPLevel].pStatsBonus;
@@ -115,28 +118,22 @@ void CStatistics::UnitKilled( const int nPlayer,
 				for ( CGlobalIter iter( theDipl.GetNParty( nPlayer ), EDI_FRIEND ); !iter.IsFinished(); iter.Iterate() )
 				{
 					CAIUnit *pUnit = dynamic_cast<CAIUnit *>( *iter );
-					if ( pUnit && pUnit->GetPlayer() == nPlayer && pUnit->GetReinforcementType() == eKillerType )
+					if ( pUnit && pUnit->GetPlayer() == nPlayer && pUnit->GetReinforcementType() == eKillerType &&
+					     !pUnit->HasTransferredExperience() )
 					{
 						if ( nOldLevel != nNewLevel ) // Only if the own level changed. Don't bother if only leader's level changed
 						{
-							if ( pOldBonus )
-							{
-								pUnit->ApplyStatsModifier( pOldBonus, false );
-							}
-							if ( pNewBonus )
-							{
-								pUnit->ApplyStatsModifier( pNewBonus, true );
-							}
+							pUnit->SetStatsModifier( NStatsModifierSource::Experience, pNewBonus );
 						}
 						if ( nOldLeaderLevel !=
 						     nNewLeaderLevel ) // Only if the leader's level changed. Don't bother if only own level changed
 						{
 							const NDb::SUnitStatsModifier *pNewLeaderBonus =
 									pScenarioTracker->GetLeaderModifier( nPlayer, eKillerType );
-							pUnit->ApplyStatsModifier( pOldLeaderBonus, false );
-							pUnit->ApplyStatsModifier( pNewLeaderBonus, true );
+							pUnit->SetStatsModifier( NStatsModifierSource::Leader, pNewLeaderBonus );
 						}
 						pUnit->InitSpecialAbilities( nOldAbilityLevel + 1 );
+						updater.AddUpdate( 0, ACTION_NOTIFY_RPG_CHANGED, pUnit, -1 );
 					}
 				}
 

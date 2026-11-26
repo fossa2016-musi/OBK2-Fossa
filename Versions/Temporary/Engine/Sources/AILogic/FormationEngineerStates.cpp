@@ -411,6 +411,9 @@ void CFormationRepairUnitState::FindUnitToServe( const CVec2 &vCenter,
 
 void CFormationRepairUnitState::Segment()
 {
+	// Rebuild the track target from the actual unit, including for states restored from older saves.
+	pTank = dynamic_cast_ptr<CTank *>( pUnitInQuiestion );
+
 	// реакция на смещение юнита
 	if ( EFRUS_WAIT_FOR_HOME_TRANSPORT != eState )
 	{
@@ -425,9 +428,8 @@ void CFormationRepairUnitState::Segment()
 		}
 		else if ( pUnitInQuiestion->GetHitPoints() == pUnitInQuiestion->GetStats()->fMaxHP )
 		{
-			const EUnitRPGType type = pUnitInQuiestion->GetStats()->etype;
-			// у танков - проверить гусеницу.
-			if ( !::IsArmor( type ) && !::IsSPG( type ) && !static_cast_ptr<CTank *>( pUnitInQuiestion )->IsTrackDamaged() )
+			// Only tanks have tracks; repairable artillery and trains are unrelated classes.
+			if ( !pTank || !pTank->IsTrackDamaged() )
 			{
 				eState = EFRUS_FIND_UNIT_TO_SERVE;
 			}
@@ -464,11 +466,8 @@ void CFormationRepairUnitState::Segment()
 			{
 				pUnitInQuiestion = pred.GetUnit();
 				vPointInQuestion = pUnitInQuiestion->GetCenterPlain();
-				EUnitRPGType type = pUnitInQuiestion->GetStats()->etype;
-				if ( ::IsArmor( type ) || ::IsSPG( type ) || ::IsTrain( type ) )
-				{
-					pTank = static_cast_ptr<CTank *>( pUnitInQuiestion );
-				}
+				// Refresh even for non-tanks, so servicing cannot use a previous target's tracks.
+				pTank = dynamic_cast_ptr<CTank *>( pUnitInQuiestion );
 				eState = EFRUS_START_APPROACH;
 				fRepCost = pUnitInQuiestion->GetStats()->fRepairCost * SConsts::REPAIR_COST_ADJUST;
 				break;
@@ -649,6 +648,16 @@ CFormationResupplyUnitState::CFormationResupplyUnitState( class CFormation *pUni
 
 void CFormationResupplyUnitState::Segment()
 {
+	// Older saves can retain a previous squad after the service target changes.
+	CSoldier *pCurrentSoldier = dynamic_cast<CSoldier *>( pUnitInQuiestion.GetPtr() );
+	if ( pSquadInQuestion && ( !pCurrentSoldier || pCurrentSoldier->GetFormation() != pSquadInQuestion ||
+	                           iCurUnitInFormation < 0 || iCurUnitInFormation >= pSquadInQuestion->Size() ||
+	                           ( *pSquadInQuestion )[iCurUnitInFormation] != pCurrentSoldier ) )
+	{
+		pSquadInQuestion = 0;
+		iCurUnitInFormation = 0;
+	}
+
 	// реакция на смещение юнита
 	if ( EFRUS_WAIT_FOR_HOME_TRANSPORT != eState )
 	{
@@ -694,15 +703,14 @@ void CFormationResupplyUnitState::Segment()
 			{
 				pUnitInQuiestion = pred.GetUnit();
 				vPointInQuestion = pUnitInQuiestion->GetCenterPlain();
-				//				EUnitRPGType type = pUnitInQuiestion->GetStats()->etype;
-				CPtr<CSoldier> pSold;
-				if ( ::IsInfantry( pUnitInQuiestion->GetStats()->etype ) &&
-				     ( pSold = static_cast_ptr<CSoldier *>( pUnitInQuiestion ) ) &&
-				     ( pSquadInQuestion = pSold->GetFormation() ) )
+				// A vehicle target must not continue the previous infantry squad's service sequence.
+				pSquadInQuestion = 0;
+				iCurUnitInFormation = 0;
+				CPtr<CSoldier> pSold = dynamic_cast_ptr<CSoldier *>( pUnitInQuiestion );
+				if ( pSold && ( pSquadInQuestion = pSold->GetFormation() ) && pSquadInQuestion->Size() > 0 )
 				{
 					pUnitInQuiestion = ( *pSquadInQuestion )[0];
 					vPointInQuestion = pUnitInQuiestion->GetCenterPlain();
-					iCurUnitInFormation = 0;
 				}
 				eState = EFRUS_START_APPROACH;
 			}
@@ -1911,7 +1919,7 @@ CFormationGunCrewState::CFormationGunCrewState( class CFormation *_pUnit, CArtil
 	for ( int i = 0; i < nSize; ++i )
 	{
 		( *pUnit )[i]->AllowLieDown( false );
-		( *pUnit )[i]->ApplyStatsModifier( pStats->pInnerUnitBonus, true );
+		( *pUnit )[i]->SetStatsModifier( NStatsModifierSource::GunCrew, pStats->pInnerUnitBonus );
 	}
 	b360DegreesRotate = pStats->GetPlatform( pArtillery->GetUniqueId(), 1 ).constraint.wMax >= 65535;
 	ClearState();
@@ -2084,9 +2092,9 @@ void CFormationGunCrewState::Segment()
 					bReloadInProgress = false;
 				}
 			}
-			else if ( abs( wCurTurretVerDir - wTurretVerDir ) > 0 )
+			else if ( std::abs( wCurTurretVerDir - wTurretVerDir ) > 0 )
 			{
-				if ( abs( wCurTurretHorDir - wTurretHorDir ) > 0 )
+				if ( std::abs( wCurTurretHorDir - wTurretHorDir ) > 0 )
 				{
 					eGunOperateSubState = EGOSS_AIM;
 				}
@@ -2648,7 +2656,7 @@ void CFormationGunCrewState::SendThatAreNotOnPlace( const bool bNoAnimation )
 				{
 					NI_ASSERT( dynamic_cast<CArtilleryCrewPath *>( crewMember.pUnit->GetSmoothPath() ) != 0, "wrong path" );
 					CArtilleryCrewPath *pPath = checked_cast<CArtilleryCrewPath *>( crewMember.pUnit->GetSmoothPath() );
-					pPath->SetParams( crewMember.vServePoint, sqrt( fDiff2 ) / SConsts::AI_SEGMENT_DURATION );
+					pPath->SetParams( crewMember.vServePoint, std::sqrt( fDiff2 ) / SConsts::AI_SEGMENT_DURATION );
 
 					if ( !crewMember.pUnit->IsInSolidPlace() )
 					{
@@ -2733,7 +2741,7 @@ void CFormationGunCrewState::Interrupt()
 	for ( int i = 0; i < nSize; ++i )
 	{
 		CSoldier *pSold = ( *pUnit )[i];
-		( *pUnit )[i]->ApplyStatsModifier( pStats->pInnerUnitBonus, false );
+		( *pUnit )[i]->RemoveStatsModifier( NStatsModifierSource::GunCrew );
 		pSold->SetFree();
 		pSold->AllowLieDown( true );
 		pSold->RestoreSmoothPath();

@@ -5,6 +5,7 @@
 #include "InterfaceState.h"
 #include "Misc/StringConversions.h"
 #include "Misc/StrProc.h"
+#include "MPCoopRules.h"
 #include "MPLANTest.h"
 #include "MPManagerMode.h"
 #include "MPPacketTraceLog.h"
@@ -17,20 +18,59 @@
 #include "Server_Client_Common/GamePackets.h"
 #include "System/WinFrame.h"
 
+#include <algorithm>
+
 #include <fmt/format.h>
 
 // CMPManagerMode - packet handling methods
 
 bool CMPManagerMode::OnB2SlotInfoPacket( class CB2SlotInfoPacket *pPacket )
 {
+	// Once running, membership changes only at synchronized drop boundaries.
+	if ( IsGameRunning() )
+	{
+		return true;
+	}
 	DebugTrace( "+++ Slot Info packet from client %d for slot %d, name %s, conn %d",
 	            pPacket->nClientID,
 	            pPacket->nSlot,
 	            pPacket->info.szName.c_str(),
 	            pPacket->info.wConnectedTo );
 	// Store for myself
+	// Sparse COOP player IDs can arrive before the map description. Stage them
+	// within the protocol mask capacity, then validate against the received map.
+	if ( !gameDesc.pMPMap && pPacket->nSlot >= 0 && pPacket->nSlot < 16 && pPacket->nSlot >= slots.size() )
+	{
+		slots.resize( pPacket->nSlot + 1 );
+	}
 	NI_VERIFY(
 			pPacket->nSlot >= 0 && pPacket->nSlot < slots.size(), "PRG: Got slot info that is outside bounds", return true );
+	if ( gameDesc.pMPMap )
+	{
+		if ( !NGameX::IsHumanMultiplayerSlot( gameDesc, pPacket->nSlot ) )
+		{
+			return true;
+		}
+		if ( NGameX::IsCoopGame( gameDesc ) )
+		{
+			pPacket->info.nTeam = 0;
+		}
+		const auto nations = NGameX::GetAllowedMultiplayerNationsForSlot( gameDesc, pPacket->nSlot );
+		if ( pPacket->info.bPresent &&
+		     std::find( nations.begin(), nations.end(), pPacket->info.nCountry ) == nations.end() )
+		{
+			// The join handshake can precede the client learning the forced nation.
+			if ( pPacket->info.bAccept || nations.empty() )
+			{
+				return true;
+			}
+			pPacket->info.nCountry = nations.front();
+		}
+		if ( NGameX::IsMultiplayerNationSelectionDisabled( gameDesc ) )
+		{
+			pPacket->info.bRandomCountry = false;
+		}
+	}
 	//NI_VERIFY( IsInGameRoom(), "PRG: Received slot info while not in game room", return true );
 	if ( pPacket->info.bPresent && !IsPlayerPresent( pPacket->nSlot ) )
 	{
@@ -52,7 +92,8 @@ bool CMPManagerMode::OnB2SlotInfoPacket( class CB2SlotInfoPacket *pPacket )
 	SMPSlot &slot = slots[pPacket->nSlot];
 	int nStoredPing = slot.nPing;
 	slot = pPacket->info;
-	slot.nClientID = pPacket->nClientID;
+	// A host sends empty/closed slots too; those entries do not own its client ID.
+	slot.nClientID = slot.bPresent ? pPacket->nClientID : -1;
 	slot.nPing = nStoredPing;
 
 	if ( nOwnSlot >= 0 )
@@ -139,17 +180,70 @@ bool CMPManagerMode::OnB2GameRoomStartGamePacket( class CB2GameRoomStartGamePack
 {
 	NI_VERIFY( IsInGameRoom() && !IsGameHost(), "PRG: StartGame received by not a client", return true );
 
-	//DebugTrace( "+++ StartGame packet from client %d", pPacket->nClientID );
-	if ( pPacket->slots.size() > slots.size() )
+	if ( pPacket->nClientID != nHostClientID || nOwnSlot < 0 || nOwnSlot >= slots.size() ||
+	     pPacket->slots.size() != slots.size() || pPacket->slotRehash.size() != slots.size() )
 	{
-		slots.resize( nSlotsUsed );
+		return true;
 	}
-	RehashSlots( pPacket->slotRehash );
+	std::vector<bool> used( slots.size(), false );
 	for ( int i = 0; i < slots.size(); ++i )
 	{
-		slots[i].nCountry = pPacket->slots[i].nCountry;
-		slots[i].nTeam = pPacket->slots[i].nTeam;
+		const int nTarget = pPacket->slotRehash[i];
+		if ( nTarget >= slots.size() || used[nTarget] || ( NGameX::IsCoopGame( gameDesc ) && nTarget != i ) )
+		{
+			return true;
+		}
+		used[nTarget] = true;
 	}
+	// Validate the complete host snapshot before changing local slot placement.
+	// Other peers' colour, presence and ready updates may still be in flight.
+	std::vector<SMPSlot> startSlots( pPacket->slots );
+	const int nNewOwnSlot = pPacket->slotRehash[nOwnSlot];
+	if ( !startSlots[nNewOwnSlot].bPresent || startSlots[nNewOwnSlot].nClientID != GetOwnClientID() )
+	{
+		return true;
+	}
+	bool bHostPresent = false;
+	for ( int i = 0; i < startSlots.size(); ++i )
+	{
+		SMPSlot &slot = startSlots[i];
+		if ( !slot.bPresent )
+		{
+			// Empty and map-controlled slots never own a network connection.
+			slot.nClientID = -1;
+			continue;
+		}
+		if ( slot.nClientID < 0 )
+		{
+			return true;
+		}
+		bHostPresent |= slot.nClientID == nHostClientID;
+		for ( int j = 0; j < i; ++j )
+		{
+			if ( startSlots[j].bPresent && startSlots[j].nClientID == slot.nClientID )
+			{
+				return true;
+			}
+		}
+	}
+	if ( !bHostPresent )
+	{
+		return true;
+	}
+	std::string szError;
+	if ( !NGameX::ValidateMultiplayerLobby( gameDesc, startSlots, &szError ) )
+	{
+		auto *pFailure = new SMPUIGameRoomInitMessage( SMPUIGameRoomInitMessage::ERR_CONNECT_FAILED );
+		pFailure->szDetail = szError;
+		PushMessage( pFailure );
+		OnLeaveGame();
+		return true;
+	}
+	// Swap preserves every authoritative client ID without SMPSlot's partial assignment.
+	slots.swap( startSlots );
+	bBaseReinforcementBonuses = pPacket->bBaseReinforcementBonuses;
+	nOwnSlot = nNewOwnSlot;
+	nSlotsUsed = NGameX::GetPresentMultiplayerPlayerCount( slots );
 	StartGame();
 
 	return true;
@@ -165,12 +259,52 @@ bool CMPManagerMode::OnB2GameSpecificInfoPacket( class CB2GameSpecificInfoPacket
 		pPacket->info.nPlayers = -1;
 	}
 
-	if ( !IsInGameRoom() || IsGameHost() )
+	if ( !IsInGameRoom() || IsGameHost() || pPacket->nClientID != nHostClientID )
 	{
 		return true;
 	}
 
 	gameDesc = pPacket->info;
+	std::string szError;
+	if ( !NGameX::ResolveMultiplayerMapRules( &gameDesc, &szError ) )
+	{
+		auto *pFailure = new SMPUIGameRoomInitMessage( SMPUIGameRoomInitMessage::ERR_CONNECT_FAILED );
+		pFailure->szDetail = szError;
+		PushMessage( pFailure );
+		OnLeaveGame();
+		return true;
+	}
+	slots.resize( NGameX::GetMultiplayerSlotCount( gameDesc ) );
+	for ( int i = 0; i < slots.size(); ++i )
+	{
+		if ( !NGameX::IsHumanMultiplayerSlot( gameDesc, i ) )
+		{
+			slots[i].Clear();
+			slots[i].bAccept = true;
+			continue;
+		}
+		if ( NGameX::IsCoopGame( gameDesc ) )
+		{
+			slots[i].nTeam = 0;
+		}
+		const auto nations = NGameX::GetAllowedMultiplayerNationsForSlot( gameDesc, i );
+		if ( std::find( nations.begin(), nations.end(), slots[i].nCountry ) == nations.end() )
+		{
+			slots[i].nCountry = nations.front();
+		}
+		if ( NGameX::IsMultiplayerNationSelectionDisabled( gameDesc ) )
+		{
+			slots[i].bRandomCountry = false;
+		}
+	}
+	if ( nOwnSlot >= 0 && !NGameX::IsHumanMultiplayerSlot( gameDesc, nOwnSlot ) )
+	{
+		auto *pFailure = new SMPUIGameRoomInitMessage( SMPUIGameRoomInitMessage::ERR_CONNECT_FAILED );
+		pFailure->szDetail = "<val MP_JOIN_INVALID_HUMAN_SLOT>";
+		PushMessage( pFailure );
+		OnLeaveGame();
+		return true;
+	}
 	OnGameSpecificInfo();
 
 	return true;
@@ -227,15 +361,28 @@ bool CMPManagerMode::OnChatPacket( class CChatPacket *pPacket )
 
 bool CMPManagerMode::OnSlotNumberPacket( class CSlotNumberPacket *pPacket )
 {
+	if ( IsGameRunning() || bGameRoomInit || IsGameHost() )
+	{
+		return true;
+	}
 	DebugTrace( "+++ SlotNumber packet from client %d, assigned slot %d", pPacket->nClientID, pPacket->nSlot );
 	nHostClientID = pPacket->nClientID;
+	if ( pPacket->nSlot < 0 || pPacket->nSlot >= 16 ||
+	     ( gameDesc.pMPMap && !NGameX::IsHumanMultiplayerSlot( gameDesc, pPacket->nSlot ) ) )
+	{
+		return true;
+	}
+	if ( pPacket->nSlot >= slots.size() )
+	{
+		slots.resize( pPacket->nSlot + 1 );
+	}
 	nOwnSlot = pPacket->nSlot;
-	++nSlotsUsed;
 	slots[nOwnSlot].szName = szMPName;
 	slots[nOwnSlot].nClientID = GetOwnClientID();
-	slots[nOwnSlot].nTeam = nOwnSlot % 2;
+	slots[nOwnSlot].nTeam = NGameX::IsCoopGame( gameDesc ) ? 0 : nOwnSlot % 2;
 	slots[nOwnSlot].nColour = nOwnSlot % ( ( pMPConsts ) ? pMPConsts->playerColorInfos.size() : 4 );
 	slots[nOwnSlot].bPresent = true;
+	nSlotsUsed = NGameX::GetPresentMultiplayerPlayerCount( slots );
 	ulHostCheckSum = pPacket->ulCheckSum;
 
 	for ( std::list<int>::iterator it = pendingClients.begin(); it != pendingClients.end(); ++it )
@@ -257,6 +404,10 @@ bool CMPManagerMode::OnConnectGameFailedPacket( class CConnectGameFailed *pPacke
 
 bool CMPManagerMode::OnB2SuggestKickPacket( class CB2SuggestKickPacket *pPacket )
 {
+	if ( !IsGameRunning() || bInitialLoadInProgress )
+	{
+		return true;
+	}
 	// Vote accounting must use packet sender identity, not local slot order, to stay deterministic across peers.
 	const int nVoterSlot = GetSlotByClientID( pPacket->nClientID );
 	if ( nVoterSlot < 0 || nVoterSlot >= slots.size() || !IsPlayerPresent( nVoterSlot ) )
@@ -265,13 +416,17 @@ bool CMPManagerMode::OnB2SuggestKickPacket( class CB2SuggestKickPacket *pPacket 
 	}
 
 	const int nSlotToKick = pPacket->nSlotToKick;
-	if ( nSlotToKick < 0 || nSlotToKick >= slots.size() || !IsPlayerPresent( nSlotToKick ) )
+	if ( nSlotToKick < 0 || nSlotToKick >= lags.size() || !IsPlayerLagging( nSlotToKick ) ||
+	     nVoterSlot >= lags[nSlotToKick].timeKickVotes.size() ||
+	     ( nVoterSlot < playerDrops.size() && playerDrops[nVoterSlot].GetSegment() >= 0 ) ||
+	     ( nSlotToKick < playerDrops.size() && playerDrops[nSlotToKick].GetSegment() >= 0 ) )
 	{
 		return true;
 	}
 
 	const uint32_t dwPreVotes = lags[nSlotToKick].dwHatedBy;
 	lags[nSlotToKick].dwHatedBy |= ( 1UL << nVoterSlot );
+	lags[nSlotToKick].timeKickVotes[nVoterSlot] = GameTimer()->GetAbsTime();
 	NGameX::MatchPacketTrace_Log( IsValid( pTransceiver ) ? pTransceiver->GetCurrentCommonSegment() : -1,
 	                              "RX",
 	                              "CB2SuggestKickPacket",
@@ -301,29 +456,27 @@ bool CMPManagerMode::OnB2LagTimeUpdatePacket( class CB2LagTimeUpdatePacket *pPac
 	// Queued reports from departing clients must not consume survivors' budgets.
 	// A scheduled drop already ends participation before the visible slot clears.
 	if ( !IsPlayerPresent( nSenderSlot ) || !IsPlayerPresent( nPlayer ) ||
-	     ( nSenderSlot < scheduledDropSegmentBySlot.size() && scheduledDropSegmentBySlot[nSenderSlot] >= 0 ) ||
-	     ( nPlayer < scheduledDropSegmentBySlot.size() && scheduledDropSegmentBySlot[nPlayer] >= 0 ) )
+	     ( nSenderSlot < playerDrops.size() && playerDrops[nSenderSlot].GetSegment() >= 0 ) ||
+	     ( nPlayer < playerDrops.size() && playerDrops[nPlayer].GetSegment() >= 0 ) )
 	{
 		return true;
 	}
 
 	SLagInfo &lag = lags[pPacket->nPlayer];
+	// This sender observed the target recover. Its reliable stream orders this
+	// withdrawal after its previous kick votes, including a zero-budget recovery.
+	lag.dwHatedBy &= ~( 1UL << nSenderSlot );
 	//DebugTrace( "*** LAG UPDATE player %d, time %d --> %d", pPacket->nPlayer, lag.nLagLeft, pPacket->nTimeLeft );
 	const int nPreLagLeft = lag.nLagLeft;
 	// The packet contains a remaining budget, while an active local timer stores
 	// its budget at timeStartLag. Charge elapsed time once before comparing them;
 	// otherwise every peer's resume report charges the same pause again.
-	const uint32_t dwPlayerBit = 1UL << pPacket->nPlayer;
-	const bool bTimerRunning =
-			pPacket->nPlayer == nOwnSlot ? ( dwUserPausedPlayers & dwPlayerBit ) != 0 : ( dwLaggersOld & dwPlayerBit ) != 0;
-	if ( bTimerRunning )
-	{
-		const NTimer::STime curTime = GameTimer()->GetAbsTime();
-		const int nTimeLeft = lag.nLagLeft - ( curTime - lag.timeStartLag );
-		lag.nLagLeft = (std::max)( nTimeLeft, 0 );
-		lag.timeStartLag = curTime;
-	}
+	AccountLagTime( nPlayer, GameTimer()->GetAbsTime() );
 	lag.nLagLeft = (std::min)( (std::max)( pPacket->nTimeLeft, 0 ), lag.nLagLeft );
+	if ( lag.nLagLeft != nPreLagLeft )
+	{
+		SendLagInfo();
+	}
 	NGameX::MatchPacketTrace_Log(
 			IsValid( pTransceiver ) ? pTransceiver->GetCurrentCommonSegment() : -1,
 			"RX",
@@ -336,13 +489,19 @@ bool CMPManagerMode::OnB2LagTimeUpdatePacket( class CB2LagTimeUpdatePacket *pPac
 
 bool CMPManagerMode::OnB2UserPausePacket( class CB2UserPausePacket *pPacket )
 {
-	if ( !IsGameRunning() )
+	if ( !IsGameRunning() || !IsValid( pTransceiver ) || pTransceiver->IsGameEnded() )
 	{
 		return true;
 	}
 
 	const int nSlot = GetSlotByClientID( pPacket->nClientID );
-	if ( nSlot < 0 || nSlot >= slots.size() || !IsPlayerPresent( nSlot ) )
+	if ( nSlot < 0 || nSlot >= lags.size() || nSlot == nOwnSlot || !IsPlayerPresent( nSlot ) ||
+	     ( nSlot < playerDrops.size() && playerDrops[nSlot].GetSegment() >= 0 ) )
+	{
+		return true;
+	}
+	const uint32_t dwPlayerBit = 1UL << nSlot;
+	if ( ( ( dwUserPausedPlayers & dwPlayerBit ) != 0 ) == pPacket->bPaused )
 	{
 		return true;
 	}
@@ -350,12 +509,15 @@ bool CMPManagerMode::OnB2UserPausePacket( class CB2UserPausePacket *pPacket )
 	const uint32_t dwPreUserPausedPlayers = dwUserPausedPlayers;
 	if ( pPacket->bPaused )
 	{
-		dwUserPausedPlayers |= ( 1UL << nSlot );
+		dwUserPausedPlayers |= dwPlayerBit;
 	}
 	else
 	{
-		dwUserPausedPlayers &= ~( 1UL << nSlot );
+		dwUserPausedPlayers &= ~dwPlayerBit;
 	}
+	// Announced pauses update UI and elapsed-time accounting immediately. They
+	// never call CommandTimeOut: this peer must still produce its own commands.
+	UpdateLagState( true );
 	NGameX::MatchPacketTrace_Log( IsValid( pTransceiver ) ? pTransceiver->GetCurrentCommonSegment() : -1,
 	                              "RX",
 	                              "CB2UserPausePacket",
@@ -375,6 +537,12 @@ bool CMPManagerMode::OnB2DropPlayerAtSegmentPacket( class CB2DropPlayerAtSegment
 	{
 		return true;
 	}
+	if ( pPacket->nSlotToDrop < 32 && ( dwRecoveryRound & ( uint32_t( 1 ) << pPacket->nSlotToDrop ) ) != 0 )
+	{
+		// Recovery snapshots are immutable. A delayed graceful/legacy cutoff
+		// cannot introduce an unreported decision during or after that recovery.
+		return true;
+	}
 	const int nPreviousHostClientID = nHostClientID;
 
 	NGameX::MatchPacketTrace_Log(
@@ -387,6 +555,22 @@ bool CMPManagerMode::OnB2DropPlayerAtSegmentPacket( class CB2DropPlayerAtSegment
 
 	if ( !IsAuthoritativeDropPacket( pPacket ) )
 	{
+		const int nSlot = pPacket->nSlotToDrop;
+		if ( nSlot >= 0 && nSlot < playerDrops.size() && IsValid( pTransceiver ) &&
+		     playerDrops[nSlot].DeferSelfAnnouncement(
+						 pPacket->nClientID, GetSlotClientID( nSlot ), pPacket->nSegment, pTransceiver->GetLatency() ) )
+		{
+			// A successor may have already left while this peer is still waiting for
+			// its predecessor's handoff. Retain only its own authenticated departure;
+			// this grants no authority until it becomes the known control host.
+			NGameX::MatchPacketTrace_Log(
+					pTransceiver->GetCurrentCommonSegment(),
+					"RX",
+					"HostDropDeferred",
+					pPacket->nClientID,
+					fmt::format( "slot={} target_seg={} host_id={}", nSlot, pPacket->nSegment, nHostClientID ) );
+			return true;
+		}
 		NGameX::MatchPacketTrace_Log(
 				IsValid( pTransceiver ) ? pTransceiver->GetCurrentCommonSegment() : -1,
 				"RX",
@@ -399,20 +583,32 @@ bool CMPManagerMode::OnB2DropPlayerAtSegmentPacket( class CB2DropPlayerAtSegment
 
 	// Waiting is stopped immediately by SchedulePlayerRemoval. Keep the host's
 	// simulation boundary unchanged even if this client is currently behind it.
-	ScheduleSynchronizedPlayerDrop( pPacket->nSlotToDrop, pPacket->nSegment );
-	if ( nHostClientID != nPreviousHostClientID && IsGameControlHost() )
+	const bool bChanged = ScheduleSynchronizedPlayerDrop( pPacket->nSlotToDrop, pPacket->nSegment );
+	if ( bChanged && IsDepartureRecoveryActive() )
 	{
-		// The departing host may have reached only some peers before disconnecting.
-		// Its successor relays the same accepted boundary before it can finish too.
-		// Only a newly assumed authority relays, so duplicates cannot loop.
+		// A different player surrendered while recovery was collecting snapshots.
+		// Grow the cohort exclusion and fence every report from the older round.
+		BeginDepartureRecovery( uint32_t( 1 ) << pPacket->nSlotToDrop );
+	}
+	if ( ( bChanged || nHostClientID != nPreviousHostClientID ) && IsGameControlHost() )
+	{
+		// A backend removal may have promoted us before the old host's announcement
+		// arrived. Relay every earlier accepted decision, including that ordering;
+		// peers which missed the original must receive the correction as well.
+		// Unchanged duplicates never relay, so a forwarded decision cannot loop.
 		BroadcastSynchronizedPlayerDrop(
-				pPacket->nSlotToDrop, scheduledDropSegmentBySlot[pPacket->nSlotToDrop], "host_handoff" );
+				pPacket->nSlotToDrop, playerDrops[pPacket->nSlotToDrop].GetSegment(), "host_handoff" );
 	}
 	return true;
 }
 
 bool CMPManagerMode::OnB2GameLostPacket( class CB2GameLostPacket *pPacket )
 {
+	if ( NGameX::IsCoopGame( gameDesc ) )
+	{
+		// COOP results come only from simulation Lua, never a CLASSIC human loss packet.
+		return true;
+	}
 	if ( !IsGameRunning() || !IsValid( pTransceiver ) || pPacket->nGameID != nGameID || pPacket->nSegment < 0 )
 	{
 		return true;

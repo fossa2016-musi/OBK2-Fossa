@@ -5,9 +5,10 @@ MechUnitRPGStats.xdb, then add this reference inside <MechUnitRPGStats>:
 
     <ExtendedStats href="ExtendedStats.xdb" />
 
-Both settings belong to the artillery (or other mechanical unit), not its truck.
+These settings belong to the artillery (or other mechanical unit), not its truck.
 An absent reference keeps the original behavior. Each field can be omitted to use
-its default: ForwardTowed=false and VerticalOffsetAngleRad=0.0.
+its default: ForwardTowed=false, VerticalOffsetAngleRad=0.0, SpecialSightsArray empty,
+AggressiveAttacker=false, BinocularsPlatform empty.
 
 ForwardTowed=true makes the artillery face in the truck's direction during hookup
 and towing. Author LTowingPoint at the front of the artillery model and re-export
@@ -31,6 +32,76 @@ trajectories retain their existing behavior. The existing interpolation between
 launch and impact terrain heights is retained. Offsets that would launch downward
 or backward cannot reach the target; those retain the original trajectory.
 
+SpecialSightsArray adds any number of sight sectors to the normal view. See
+SpecialSights.xdb for a forward hull sector and a narrower turret sector. To try
+that example, reference SpecialSights.xdb instead of ExtendedStats.xdb, or copy
+its SpecialSightsArray into your existing ExtendedStats record.
+
+Each entry has AngleStartRad, AngleEndRad and SightRange (all default to 0.0),
+and PlatformName (empty by default). Angles are relative to the selected facing:
+zero points forward and increasing angles follow the game's positive rotation.
+Negative angles and intervals crossing zero are supported. Equal endpoints
+disable the entry; a span of at least a complete turn (2*pi radians) is a circle.
+Intervals narrower than the engine's angle resolution are ignored.
+
+An empty PlatformName uses hull facing. Otherwise it must exactly match the
+RotatePoint of a platform in the unit's platforms array. Replace "turret" in the
+example with your unit's actual RotatePoint. Platform zero follows the hull;
+other platforms follow their simulation turret's horizontal rotation as well as
+the hull. Unknown names or unavailable turrets disable that entry.
+
+SightRange uses the same units as the normal Sight stat. Sight bonuses and
+penalties apply first, then AIConsts.WarFog.MaxRadius limits the effective range.
+Non-positive ranges and non-finite values are ignored. Coverage uses the existing
+fog tile and angle resolution, terrain obstruction, and camouflage rules. All
+sectors originate at the unit's normal sight position. Overlaps count only once;
+they never reduce the original view. Units hidden inside transports or buildings
+do not gain visibility from these entries.
+
+AggressiveAttacker=true lets idle or guarding tanks and non-AA SPGs acquire enemies
+visible to their side, including targets spotted by other units, throughout their
+usable weapon range. See AggressiveAttacker.xdb, or add its AggressiveAttacker field
+to your existing ExtendedStats record. Light, medium, heavy and super tanks, plus
+assault, anti-tank and super SPGs support it. AA SPGs and towed guns do not.
+
+Automatic attacks require Fire At Will, ammunition and a valid shot from the
+current position. Normal minimum/maximum range, trajectory, obstruction, armor
+penetration and aiming constraints still apply. Hull and turret rotation are
+allowed; the unit never chases a target or moves to improve its shot. It stops
+the automatic attack when the enemy becomes hidden, friendly, dead or impossible
+to shoot, or when Hold Fire is selected, then resumes its guard order. Explicit
+move, attack, bombardment, wait and ability orders retain priority and their normal
+behavior. The flag defaults to false, preserving existing unit behavior.
+
+BinocularsPlatform selects the platform used by the Binoculars ability on ground
+mechanical units, including tanks, SPGs, transports and towed artillery. It must
+exactly match the platform's RotatePoint name. Empty, unknown or unavailable
+platforms use platform zero (the hull). See Binoculars.xdb; replace "turret" with
+your model's RotatePoint, or copy the field into your existing ExtendedStats.
+
+Assign Binoculars in the unit's UnitActions data as for infantry: enable
+ACTION_COMMAND_USE_SPYGLASS and USER_ACTION_SPYGLASS and include the
+ABILITY_USE_BINOCULAR descriptor in SpecialAbilities at an unlocked ability level.
+BinocularsPlatform only selects the facing; it does not grant the ability.
+
+The ability stops the unit and aims the selected platform at the clicked point.
+If the turret cannot reach that direction, the hull turns when the unit can
+rotate. It does not drive toward the point. The sight cone follows the actual
+platform facing while turning, uses the infantry binocular range and cone angle,
+and is capped by AIConsts.WarFog.MaxRadius. Normal circular sight and authored
+SpecialSightsArray remain active. Terrain and camouflage rules still apply.
+Interrupting the ability removes only its cone. Its state survives save/load.
+
+BlockLooseAirAttacks prevents ground mechanical units from automatically pursuing
+aircraft. Copy <BlockLooseAirAttacks>true</BlockLooseAirAttacks> into the unit's
+ExtendedStats, or link BlockLooseAirAttacks.xdb. Automatic aircraft attacks require
+a visible enemy and a usable shot from the current position, including ammunition,
+range, ceiling, firing arc and armor penetration. Hull/turret aiming is allowed;
+the unit does not chase or reposition when the aircraft leaves range. Automatic
+acquisition respects Hold Fire. Direct attack orders can still pursue the selected aircraft.
+Ground targeting retains its normal rules. The flag is independent of
+AggressiveAttacker and defaults to false; absent ExtendedStats change nothing.
+
 Suggested in-game checks with your authored model:
 - Hook up, drive straight, turn in both directions, stop and deploy the artillery.
   The front towing point should remain attached to the truck's rear, also on hills.
@@ -38,3 +109,19 @@ Suggested in-game checks with your authored model:
 - Fire at targets at several ranges with positive, negative and zero offsets;
   check the changed arc and speed, and that impacts remain near the selected target.
 - Save/load while towing and while aiming, and check the same sequence in replay.
+- Turn the hull, then aim the turret while stationary, and check that each extra
+  sector follows the selected facing while normal circular sight remains.
+- Move, destroy or transfer the observer, including with overlapping sectors;
+  check that its former coverage closes when no other unit sees that area.
+- Give a tank or SPG AggressiveAttacker and use a scout to reveal an enemy beyond
+  its own sight but within weapon range. It should aim and fire without moving.
+- Hide that enemy, move it out of range or behind cover, and toggle Hold Fire.
+  Automatic fire should stop. Move and explicit attack orders should still work.
+- Save/load during automatic fire and check the same commands in a replay.
+- Use Binoculars on a named turret, then with an empty or misspelled platform.
+  Check hull assistance at turret limits, normal sight behind the unit, and that
+  a new order removes the binocular cone. Save/load while the platform turns.
+- Give a zero-setup vehicle an AA-capable weapon and enable BlockLooseAirAttacks.
+  Fly enemy planes outside, into and back out of range: automatic fire should
+  happen only within range, without pursuit. Save/load while firing, then issue
+  a direct attack on a distant aircraft and verify that normal pursuit works.

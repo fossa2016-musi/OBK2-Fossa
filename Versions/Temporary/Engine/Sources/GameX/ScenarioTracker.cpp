@@ -642,6 +642,55 @@ void CScenarioTracker::ClearMissionScriptVars()
 	}
 }
 
+bool CScenarioTracker::SaveReplayStartState( CMemoryStream *pStream )
+{
+	// Only a campaign mission needs this. A custom mission's start state is the
+	// map, the difficulty and the tutorial flag, which the replay already
+	// carries, and that path verifies as it is.
+	if ( !pCampaign )
+	{
+		return false;
+	}
+
+	// The objective objects are left out. They are CMapObj pointers, the
+	// client's view of the map, filled in as a mission runs and still holding
+	// the previous mission's objects at this point, and nothing in the
+	// simulation reads them. Without them the snapshot is plain data: no
+	// object graph is dragged into the replay.
+	CObjectivesObjects objectivesKept;
+	std::swap( objectivesKept, objectivesObjects );
+	pStream->SetSizeDiscard( 0 );
+	{
+		// The saver writes its output out when it is destroyed, hence the scope.
+		CPtr<IBinSaver> pSaver = CreateBinSaver( pStream, SAVER_MODE_WRITE );
+		if ( IsValid( pSaver ) )
+		{
+			operator&( *pSaver );
+		}
+	}
+	std::swap( objectivesKept, objectivesObjects );
+
+	return pStream->GetSize() > 0;
+}
+
+bool CScenarioTracker::LoadReplayStartState( CMemoryStream *pStream )
+{
+	if ( pStream->GetSize() == 0 )
+	{
+		return false;
+	}
+
+	pStream->Seek( 0 );
+	CPtr<IBinSaver> pSaver = CreateBinSaver( pStream, SAVER_MODE_READ );
+	if ( !IsValid( pSaver ) )
+	{
+		return false;
+	}
+
+	operator&( *pSaver );
+	return true;
+}
+
 void CScenarioTracker::GetEnabledMissions( CMissions *_pMissions )
 {
 	if ( !pChapter )
@@ -1145,17 +1194,17 @@ void CScenarioTracker::SetObjectiveState( const int nID, const EMissionObjective
 	objectives[nID] = eState;
 }
 
-bool CScenarioTracker::GetObjectivePlaces( int nID, std::vector<CVec3> *pPlaces ) const
+bool NObjectivePresentation::ResolvePlaces( const NDb::SMissionObjective *pObjective,
+                                            const std::vector<CPtr<CMapObj>> *pObjects,
+                                            std::vector<CVec3> *pPlaces )
 {
-	CObjectivesObjects::const_iterator it = objectivesObjects.find( nID );
-	if ( it != objectivesObjects.end() )
+	pPlaces->clear();
+	if ( pObjects )
 	{
-		const CObjectiveObjects &objectiveObjects = it->second;
-		pPlaces->clear();
-		pPlaces->reserve( objectiveObjects.size() );
-		for ( int i = 0; i < objectiveObjects.size(); ++i )
+		pPlaces->reserve( pObjects->size() );
+		for ( int i = 0; i < pObjects->size(); ++i )
 		{
-			const CMapObj *pMO = objectiveObjects[i];
+			const CMapObj *pMO = ( *pObjects )[i];
 			if ( pMO && pMO->IsRefValid() && pMO->IsVisible() && pMO->IsAlive() )
 			{
 				pPlaces->push_back( pMO->GetCenter() );
@@ -1164,12 +1213,6 @@ bool CScenarioTracker::GetObjectivePlaces( int nID, std::vector<CVec3> *pPlaces 
 		return true;
 	}
 
-	pPlaces->clear();
-	const NDb::SMissionObjective *pObjective = 0;
-	if ( pMission && nID >= 0 && nID < pMission->objectives.size() )
-	{
-		pObjective = pMission->objectives[nID];
-	}
 	if ( !pObjective )
 	{
 		return false;
@@ -1185,6 +1228,19 @@ bool CScenarioTracker::GetObjectivePlaces( int nID, std::vector<CVec3> *pPlaces 
 		( *pPlaces )[i] = vPos;
 	}
 	return true;
+}
+
+bool CScenarioTracker::GetObjectivePlaces( int nID, std::vector<CVec3> *pPlaces ) const
+{
+	// Share marker placement with COOP while retaining SP's dynamic-binding precedence.
+	const CObjectivesObjects::const_iterator it = objectivesObjects.find( nID );
+	const NDb::SMissionObjective *pObjective = nullptr;
+	if ( pMission && nID >= 0 && nID < pMission->objectives.size() )
+	{
+		pObjective = pMission->objectives[nID];
+	}
+	return NObjectivePresentation::ResolvePlaces(
+			pObjective, it == objectivesObjects.end() ? nullptr : &it->second, pPlaces );
 }
 
 void CScenarioTracker::SetObjectiveObjects( int nID, const std::vector<CMapObj *> &objects )
@@ -1434,14 +1490,14 @@ bool CScenarioTracker::RegisterUnitKill( const SKillInfo &info )
 
 				const float fExpPart = fRestExp / nCount;
 				fRestExp = 0.0f;
-				for ( CLeaderList::iterator it = leaders.begin(); it != leaders.end(); ++it )
+				for ( CLeaderList::iterator itLeader = leaders.begin(); itLeader != leaders.end(); ++itLeader )
 				{
-					SLeaderInfo &leader = it->second;
+					SLeaderInfo &leaderOfIter = itLeader->second;
 
-					if ( leader.info.nRank + 1 < pCampaign->leaderRanks.size() )
+					if ( leaderOfIter.info.nRank + 1 < pCampaign->leaderRanks.size() )
 					{
 						float fExp = fExpPart;
-						bool bLevelUp = AddLeaderExp( &fExp, &leader, NDb::EReinforcementType( it->first ) );
+						bool bLevelUp = AddLeaderExp( &fExp, &leaderOfIter, NDb::EReinforcementType( itLeader->first ) );
 						bResult = bResult || bLevelUp;
 						fRestExp += fExp;
 					}

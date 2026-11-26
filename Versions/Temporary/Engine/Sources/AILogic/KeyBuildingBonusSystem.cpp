@@ -88,7 +88,8 @@ void CKeyBuildingBonusSystem::ChangeOwnership( int _nOldPlayer, int _nNewPlayer,
 		// take reinforcement point from nOldPlayer
 		if ( theDipl.GetNParty( i ) == nOldParty )
 		{
-			if ( GetScenarioTracker()->GetGameType() != IAIScenarioTracker::EGT_SINGLE )
+			// COOP bots retain map-authored cooldowns when either side captures a base.
+			if ( GetScenarioTracker()->IsMultiplayer() && !theDipl.IsAIPlayer( i ) )
 			{
 				theReinfArray.SetRecycleCoeff( i, GetScenarioTracker()->GetRecycleSpeedCoeff( nOldParty ) );
 			}
@@ -97,7 +98,8 @@ void CKeyBuildingBonusSystem::ChangeOwnership( int _nOldPlayer, int _nNewPlayer,
 			{
 				if ( !bDuringMapLoad )
 				{
-					theReinfArray.GiveReinforcementCalls( i, -1, false );
+					// The loss is already a signed delta in the multiplayer map rules.
+					theReinfArray.GiveReinforcementCalls( i, GetScenarioTracker()->GetOnBaseLostReinfPointsLoss(), false );
 				}
 
 				if ( pos->second.playerBonuses.size() > i )
@@ -112,7 +114,7 @@ void CKeyBuildingBonusSystem::ChangeOwnership( int _nOldPlayer, int _nNewPlayer,
 		// give reinforcement point to nNewPlayer
 		if ( theDipl.GetNParty( i ) == nNewParty )
 		{
-			if ( GetScenarioTracker()->GetGameType() != IAIScenarioTracker::EGT_SINGLE )
+			if ( GetScenarioTracker()->IsMultiplayer() && !theDipl.IsAIPlayer( i ) )
 			{
 				theReinfArray.SetRecycleCoeff( i, GetScenarioTracker()->GetRecycleSpeedCoeff( nNewParty ) );
 			}
@@ -121,7 +123,7 @@ void CKeyBuildingBonusSystem::ChangeOwnership( int _nOldPlayer, int _nNewPlayer,
 			{
 				if ( !bDuringMapLoad )
 				{
-					theReinfArray.GiveReinforcementCalls( i, 1, true );
+					theReinfArray.GiveReinforcementCalls( i, GetScenarioTracker()->GetOnBaseCaptureReinfPointsGain(), true );
 				}
 
 				if ( pos->second.playerBonuses.size() > i )

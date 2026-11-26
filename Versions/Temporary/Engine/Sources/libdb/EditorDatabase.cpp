@@ -16,8 +16,12 @@
 #include "System/VFS.h"
 #include "System/VFSOperations.h"
 #include "System/XMLReader.h"
+#include "Wrapper/ObjectManipulator.h"
 
 #include "libdb_export.h"
+
+#include <set>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -101,7 +105,9 @@ class CEditorDatabase : public CBasicDatabase
 
 	typedef std::unordered_map<CDBID, SElement> CElementsMap;
 	CElementsMap elementsMap; // objects map
-	bool bIndexChanged;       // index was changed during elements manipulation
+	// Files are removed by the VFS observer on Save. Do not rediscover them in the meantime.
+	std::set<CDBID> removedObjects;
+	bool bIndexChanged; // index was changed during elements manipulation
 	typedef std::unordered_map<std::string, CObj<NTypeDef::STypeDef>> CTypesMap;
 	CTypesMap typesMap; // type definitions
 	NMetaInfo::CMetaInfoMap metaInfoMap;
@@ -215,6 +221,10 @@ CBasicDatabase *CreateEditorDatabase()
 
 bool CEditorDatabase::OpenDatabase( NVFS::IVFS *_pVFS, NVFS::IFileCreator *_pFileCreator )
 {
+	// A reloaded schema can reuse an old field's address for a different type.
+	// Discard editor descriptors before loading it, or undo may skip resource links
+	// that a previous database described as structs. Reset here, not at static teardown.
+	ClearPropertyDescCache();
 	SetFileSystem( _pVFS, _pFileCreator );
 	//
 	bool bRet = NMetaInfo::CreateFullMetaInfoCopy( &metaInfoMap );
@@ -486,6 +496,10 @@ bool CEditorDatabase::RegisterResourceFile( const std::string &szFileName )
 	CElementsMap::iterator pos = elementsMap.find( dbid );
 	if ( pos == elementsMap.end() )
 	{
+		if ( removedObjects.find( dbid ) != removedObjects.end() )
+		{
+			return false;
+		}
 		bool bRegistered = ReallyRegisterResourceFile( dbid );
 		bIndexChanged = bRegistered || IsIndexChanged();
 		return bRegistered;
@@ -666,7 +680,20 @@ void CEditorDatabase::RemoveObjectInternal( const CDBID &_dbid )
 
 bool CEditorDatabase::RemoveObject( const CDBID &_dbid )
 {
+	CDBID dbid;
+	NormalizeDBID( &dbid, _dbid );
+	if ( !IsDBIDValid( dbid ) )
+	{
+		return false;
+	}
+	// Repeated removal of a stale row must not queue duplicate file deletions;
+	// otherwise recreating that name before Save could still delete the replacement.
+	if ( removedObjects.find( dbid ) != removedObjects.end() && elementsMap.find( dbid ) == elementsMap.end() )
+	{
+		return true;
+	}
 	CBasicDatabase::ReportObjectRemoved( _dbid );
+	removedObjects.insert( dbid );
 	RemoveObjectInternal( _dbid );
 	SetIndexChanged();
 	SetDataChanged();
@@ -700,9 +727,34 @@ bool CEditorDatabase::RenameObjectInternal( const CDBID &dbidOld,
 	}
 	//
 	ReportObjectMoved( dbidOld, dbidNew );
+	removedObjects.insert( dbidOld );
 	//
 	RemoveObjectInternal( dbidOld );
 	AddNewObjectInternal( dbidNew, pReferencedObj );
+	// Generated CDBPtr fields follow the renamed resource. Editor-only fields
+	// own DBIDs, so update those references explicitly after the new name exists.
+	std::vector<CObj<IObjMan>> loaded;
+	for ( const auto &entry : elementsMap )
+	{
+		if ( entry.second.pBind && entry.second.pBind->IsLoaded() )
+		{
+			loaded.push_back( entry.second.pBind.GetPtr() );
+		}
+	}
+	// Include unsaved references, which the scan of on-disk XDBs cannot see.
+	for ( const auto &object : loaded )
+	{
+		CObj<IObjManIterator> fields = object->CreateIterator( true );
+		for ( ; fields && !fields->IsEnd(); fields->Next() )
+		{
+			CVariant value;
+			const std::string name = fields->GetName();
+			if ( object->GetValue( name, &value ) && value.GetType() == CVariant::VT_DBID && value.GetDBID() == dbidOld )
+			{
+				object->SetValue( name, dbidNew );
+			}
+		}
+	}
 	SetIndexChanged();
 	MarkChanged( dbidNew );
 	//
@@ -855,6 +907,35 @@ void CEditorDatabase::MarkChanged( const CDBID &dbid )
 	CBasicDatabase::ReportObjectChanged( dbid );
 }
 
+bool SerializeObject( IObjMan *pObject, CDataStream *pStream )
+{
+	auto *pBind = dynamic_cast<NBind::CBindStruct *>( pObject );
+	if ( !pBind || !pStream || !pStream->IsOk() || !pStream->CanWrite() )
+	{
+		return false;
+	}
+	// Use the editor bindings so hidden metadata and unsaved values survive an
+	// archive export. Do not reset dirty flags or write the database index here.
+	NLXML::CXMLDocument document;
+	document.AddChild( new NLXML::CXMLDeclaration );
+	auto *pRoot = new NLXML::CXMLElement;
+	pRoot->SetValue( pBind->GetTypeName() );
+	for ( const auto &attribute : pBind->GetAttributes() )
+	{
+		pRoot->SetAttribute( attribute.first, WideToUTF8( attribute.second ) );
+	}
+	document.AddChild( pRoot );
+	if ( !pBind->SaveXML( "", pBind->GetMetaInfo()->pStructTypeDef, pRoot ) )
+	{
+		return false;
+	}
+	{
+		NLXML_STREAM stream( pStream );
+		document.Store( stream );
+	}
+	return pStream->IsOk();
+}
+
 void CEditorDatabase::SaveChanges()
 {
 	szLastSaveError.clear();
@@ -868,36 +949,11 @@ void CEditorDatabase::SaveChanges()
 			CMemoryStream fileStream;
 			if ( fileStream.IsOk() )
 			{
-				NLXML::CXMLDocument xmlDocument;
-				// add XML declaration
-				NLXML::CXMLDeclaration *pDeclaration = new NLXML::CXMLDeclaration();
-				xmlDocument.AddChild( pDeclaration );
-				// create root element and set attributes
-				const std::string &szTypeName = itElement->second.pBind->GetTypeName();
-				const NBind::CAttributesList &attributes = itElement->second.pBind->GetAttributes();
-				NLXML::CXMLElement *pBaseNode = new NLXML::CXMLElement();
-				pBaseNode->SetValue( itElement->second.pBind->GetTypeName() );
-				for ( NBind::CAttributesList::const_iterator itAttribute = attributes.begin(); itAttribute != attributes.end();
-				      ++itAttribute )
-				{
-					std::string szUTF8Attribute;
-					szUTF8Attribute = WideToUTF8( itAttribute->second );
-					pBaseNode->SetAttribute( itAttribute->first, szUTF8Attribute );
-				}
-				xmlDocument.AddChild( pBaseNode );
-				// save object to root element
-				if ( !itElement->second.pBind->SaveXML(
-								 "", itElement->second.pBind->GetMetaInfo()->pStructTypeDef, pBaseNode ) )
+				if ( !SerializeObject( itElement->second.pBind, &fileStream ) )
 				{
 					ReportSaveError( "Cannot serialize " + szFileName );
 					bHasFailedElements = true;
 					continue;
-				}
-				//
-				{
-					// Flush the XML writer's final buffered bytes before committing.
-					NLXML_STREAM stream( &fileStream );
-					xmlDocument.Store( stream );
 				}
 				std::string error;
 				if ( !NVFS::WriteFile( GetFileCreator(), szFileName, fileStream, &error ) )
@@ -924,6 +980,7 @@ void CEditorDatabase::SaveChanges()
 	{
 		ResetDataChanged();
 		ReportSaveAllChanges();
+		removedObjects.clear();
 	}
 	else
 	{
@@ -933,6 +990,8 @@ void CEditorDatabase::SaveChanges()
 
 void CEditorDatabase::DropCachedResources()
 {
+	const auto deleted = std::move( removedObjects );
+	removedObjects.clear();
 	{
 		// collect new unsaved objects to remove it
 		std::list<CDBID> newObjects;
@@ -948,6 +1007,11 @@ void CEditorDatabase::DropCachedResources()
 		{
 			RemoveObjectInternal( *it );
 		}
+	}
+	// Restore deleted entries before reloading references that may point at them.
+	for ( const auto &dbid : deleted )
+	{
+		RegisterResourceFile( GetFileName( dbid ) );
 	}
 	// reload all changed resources
 	for ( CElementsMap::iterator it = elementsMap.begin(); it != elementsMap.end(); ++it )

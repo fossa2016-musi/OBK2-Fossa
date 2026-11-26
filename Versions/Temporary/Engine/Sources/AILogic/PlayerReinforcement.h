@@ -2,6 +2,8 @@
 
 #include "Stats_B2_M1/DBMapInfo.h"
 
+#include "AILogic_export.h"
+
 class CCommonUnit;
 
 // holds reinforcement points and avaliable player's reinforcements
@@ -18,19 +20,23 @@ class CPlayerReinforcement
 		// Defaults cover construction before Init/load; explicit constructor values still take precedence.
 		NDb::EReinforcementType eType = {};
 		CVec2 vPoint;
+		bool bGeneralCall = false;
 
 		ZEND int operator&( IBinSaver &f )
 		{
 			f.Add( 2, &eType );
 			f.Add( 3, &vPoint );
+			// Old queued player/script commands retain their explicit-call behavior.
+			f.Add( 4, &bGeneralCall );
 			return 0;
 		}
 
 		SCallReinforcementCommand() {}
 
-		SCallReinforcementCommand( NDb::EReinforcementType _eType, const CVec2 &_vPoint )
+		SCallReinforcementCommand( NDb::EReinforcementType _eType, const CVec2 &_vPoint, bool _bGeneralCall )
 			: eType( _eType )
 			, vPoint( _vPoint )
+			, bGeneralCall( _bGeneralCall )
 		{
 		}
 	};
@@ -120,6 +126,7 @@ private:
 	void UpdateButtonsAfterCall( const NDb::EReinforcementType eType );
 	void UpdateReinfButtonState( bool bEnable, NTimer::STime timeWhenEnabled, float fPercentComplete );
 	void CheckReinfButton();
+	bool CanExecutePlayerOrder( const SCallReinforcementCommand &command ) const;
 	void UpdateAddPosition( int nID, const NDb::SReinforcementPosition &point ) const;
 	void UpdateDeletePosition( int nUniqueID ) const;
 	void AddPosition( const NDb::SReinforcementPosition &point, int nID, bool bEnabled );
@@ -131,14 +138,15 @@ private:
 	                               const float fCmdParam );
 
 public:
-	CPlayerReinforcement();
+	AILOGIC_EXPORT CPlayerReinforcement();
 
-	void AddCallReinforcementCommand( NDb::EReinforcementType eType, const CVec2 &vPoint );
+	void AddCallReinforcementCommand( NDb::EReinforcementType eType, const CVec2 &vPoint, bool bGeneralCall = false );
 	static const NDb::SDeployTemplate *GetDeployTemplate( const NDb::SReinforcementPosition &positionToDeploy,
 	                                                      NDb::EReinforcementType eType );
 	void EnablePosition( int nPositionID, bool bEnable );
 	const NDb::SReinforcementPosition *GetPosition( int nPositionID ) const;
-	void InitPlayerReinforcement( int nPlayer, const NDb::SMapInfo *pMapInfo, const NDb::SAIGameConsts *_pConsts );
+	AILOGIC_EXPORT void
+	InitPlayerReinforcement( int nPlayer, const NDb::SMapInfo *pMapInfo, const NDb::SAIGameConsts *_pConsts );
 	void CallReinforcement( NDb::EReinforcementType eType,
 	                        int nPointID,
 	                        int nScriptID,
@@ -148,31 +156,32 @@ public:
 	void CallReinforcement( NDb::EReinforcementType eType, const CVec2 &vPoint, int nScriptID );
 	void CallSuperWeapon();
 	void ShotSuperWeapon();
-	void Segment();
+	AILOGIC_EXPORT void Segment();
 
-	bool CanCallNow() const;
+	AILOGIC_EXPORT bool CanCallNow() const;
 	bool HasReinforcement( NDb::EReinforcementType eType ) const;
 	NTimer::STime GetRecycleTimeLeft() const;
 	int GetNEntries( NDb::EReinforcementType eType ) const;
 	const int GetUnitAvailability( const NDb::EDBUnitRPGType eUnit, const NDb::EReinforcementType eReinf );
 	int GetReinforcementCallsLeft() const;
 
-	void SetRecycleCoeff( const float fNewCoeff ); // -1 == doesn't recycle
+	AILOGIC_EXPORT void SetRecycleCoeff( const float fNewCoeff ); // -1 == doesn't recycle
 
 	int GetRandomPointID() const; // randomize appear point (generally for general)
 	CVec2 GetRandomPoint() const; // randomize appear point (generally for general)
 
 	bool HasGroundReinforcements() const;
 
-	void PlaceInitialUnits(); // Cheating method for placing a reinforcement and not reporting it
-	void GiveReinforcementCalls( int nCalls, bool bResetCounter ); // Adjust calls number (add/subtract) externally
+	AILOGIC_EXPORT void PlaceInitialUnits(); // Cheating method for placing a reinforcement and not reporting it
+	AILOGIC_EXPORT void GiveReinforcementCalls( int nCalls,
+	                                            bool bResetCounter ); // Adjust calls number (add/subtract) externally
 };
 
 class CPlayerReinforcementArray : public std::vector<CPlayerReinforcement>
 {
 public:
 	void Segment();
-	void InitPlayerReinforcementArray( const NDb::SMapInfo *pMapInfo, const NDb::SAIGameConsts *pConsts );
+	AILOGIC_EXPORT void InitPlayerReinforcementArray( const NDb::SMapInfo *pMapInfo, const NDb::SAIGameConsts *pConsts );
 	void SetRecycleCoeff( const int nPlayer, const float fNewCoeff ); // -1 == doesn't recycle
 	int operator&( IBinSaver &saver );
 
@@ -181,3 +190,5 @@ public:
 	                             const int nCalls,
 	                             const bool bResetCounter ); // Adjust calls number (add/subtract) externally
 };
+
+extern AILOGIC_EXPORT CPlayerReinforcementArray theReinfArray;

@@ -3,6 +3,7 @@
 #include "Cheats.h"
 #include "Common_RTS_AI/AIMap.h"
 #include "Common_RTS_AI/StaticMapHeights.h"
+#include "CommonUnit.h"
 #include "Diplomacy.h"
 #include "GlobalWarFog.h"
 #include "Graveyard.h"
@@ -19,6 +20,7 @@
 
 #include "AILogic_export.h"
 
+#include <cmath>
 #include <cstdint>
 
 static const int MAX_UPDATE_AT_SEGMENT = 100;
@@ -27,6 +29,14 @@ static const int MAX_SMOOTH_TILES_AT_SEGMENT = 1000;
 static const int HEIGHT_MULTIPLYER = 100;
 
 static int CAMOUFLAGE_RADIUS = 8;
+
+static int GetCloseVisibilityRadius( const int nSightRadius, const float fSpyDiscoveryRange )
+{
+	// Unit stats use meters; fog uses two-meter tiles. Clamp before converting large float overrides to int.
+	const float fLimit =
+			fSpyDiscoveryRange > 0.0f ? fSpyDiscoveryRange / AI_TILES_IN_VIS_TILE : float( CAMOUFLAGE_RADIUS );
+	return int( (std::max)( 0.0f, (std::min)( float( nSightRadius ), fLimit ) ) );
+}
 
 extern CEventUpdater updater;
 extern CDiplomacy theDipl;
@@ -100,7 +110,7 @@ CGlobalWarFog::SWarForFullUnitInfo::SWarForFullUnitInfo( const SWarFogUnitInfo &
                                                          const int nSpiralLength )
 	: SWarFogUnitInfo( unitInfo )
 	, vOldPos( unitInfo.vPos )
-	, nOldRadius( unitInfo.nRadius )
+	, nOldRadius( unitInfo.GetMaxSightRadius() )
 	, nParty( _nParty )
 	, updateFlag( UPD_CREATE_NEW_UNIT )
 {
@@ -118,6 +128,7 @@ void CGlobalWarFog::OnSerialize( IBinSaver &saver )
 
 void CGlobalWarFog::ReInit()
 {
+	RebuildVisibilityHierarchies();
 	miniMapWarFog.SetSizes( GetSizeX(), GetSizeY() );
 	miniMapWarFog.FillZero();
 	//miniMapSmoothTiles.clear();
@@ -188,6 +199,8 @@ void CGlobalWarFog::Init( const int _nSizeX, const int _nSizeY, const int _nMaxR
 
 void CGlobalWarFog::Clear()
 {
+	visibilityHierarchies.clear();
+	scriptVisibilityHierarchy.Clear();
 	spiral.clear();
 	spiralCoords.Clear();
 	lengths.clear();
@@ -275,6 +288,10 @@ void CGlobalWarFog::AddUnit( const int nID, const SWarFogUnitInfo &updateInfo, c
 
 	units[nID] = SWarForFullUnitInfo( updateInfo, nParty, GetSpiralLength() );
 	units[nID].nRadius = (std::min)( units[nID].nRadius, GetMaxRadius() );
+	for ( SWarFogSight &sight : units[nID].specialSights )
+	{
+		sight.nRadius = Clamp( sight.nRadius, 0, GetMaxRadius() );
+	}
 	updateUnitList.Push( nID, UPD_CREATE_NEW_UNIT, 0.0f );
 }
 
@@ -310,7 +327,9 @@ void CGlobalWarFog::UpdateUnit( const int nID, const SWarFogUnitInfo &updateInfo
 
 	if ( pos != units.end() && pos->second.updateFlag != UPD_DELETE_UNIT )
 	{
-		if ( pos->second.nRadius != updateInfo.nRadius || pos->second.sector != updateInfo.sector )
+		if ( pos->second.nRadius != updateInfo.nRadius || pos->second.sector != updateInfo.sector ||
+		     pos->second.specialSights != updateInfo.specialSights ||
+		     pos->second.fSpyDiscoveryRange != updateInfo.fSpyDiscoveryRange )
 		{
 			if ( pos->second.updateFlag == UPD_UPDATED )
 			{
@@ -319,6 +338,12 @@ void CGlobalWarFog::UpdateUnit( const int nID, const SWarFogUnitInfo &updateInfo
 
 			pos->second.nRadius = (std::min)( updateInfo.nRadius, GetMaxRadius() );
 			pos->second.sector = updateInfo.sector;
+			pos->second.specialSights = updateInfo.specialSights;
+			pos->second.fSpyDiscoveryRange = updateInfo.fSpyDiscoveryRange;
+			for ( SWarFogSight &sight : pos->second.specialSights )
+			{
+				sight.nRadius = Clamp( sight.nRadius, 0, GetMaxRadius() );
+			}
 			pos->second.vPos = updateInfo.vPos;
 			updateUnitList.Push( nID, pos->second.updateFlag, mDistance( pos->second.vOldPos, pos->second.vPos ) );
 		}
@@ -394,6 +419,8 @@ const CArray1Bit &CGlobalWarFog::GetVisibleInfoForTile( const SVector &tile )
 
 void CGlobalWarFog::OnTileChangeVisibility( const SVector &vTile, const bool bVisible, const int nParty )
 {
+	// Overlapping observers change this summary only on the real tile's zero/nonzero transition.
+	visibilityHierarchies[nParty].UpdateTile( vTile.x, vTile.y, bVisible );
 	if ( bVisible )
 	{
 		updater.TileBecameVisibleFromWarFog( vTile, nParty );
@@ -412,7 +439,9 @@ void CGlobalWarFog::AddVisibleTiles( const int nID, SWarForFullUnitInfo &unitInf
 
 	CPtr<CWarFogVisibility> pVisibility = CreateWarFogVisibility( this, unitInfo );
 
-	const int nClsLength = lengths[(std::min)( unitInfo.nRadius, CAMOUFLAGE_RADIUS )];
+	const int nRadius = unitInfo.GetMaxSightRadius();
+	const int nCloseRadius = GetCloseVisibilityRadius( nRadius, unitInfo.fSpyDiscoveryRange );
+	const int nClsLength = lengths[nCloseRadius];
 	for ( int i = 0; i < nClsLength; ++i )
 	{
 		const SVector vTile = unitInfo.vPos + GetSpiralPoint( i ).vOffset;
@@ -432,7 +461,7 @@ void CGlobalWarFog::AddVisibleTiles( const int nID, SWarForFullUnitInfo &unitInf
 		}
 	}
 
-	const int nLength = lengths[unitInfo.nRadius];
+	const int nLength = lengths[nRadius];
 	for ( int i = nClsLength; i < nLength; ++i )
 	{
 		const SVector vTile = unitInfo.vPos + GetSpiralPoint( i ).vOffset;
@@ -451,6 +480,7 @@ void CGlobalWarFog::AddVisibleTiles( const int nID, SWarForFullUnitInfo &unitInf
 		}
 	}
 
+	unitInfo.nOldCloseRadius = nCloseRadius;
 	unitInfo.Update();
 }
 
@@ -458,7 +488,10 @@ void CGlobalWarFog::RemoveVisibleTiles( const int nID, SWarForFullUnitInfo &unit
 {
 	TWarFog &thisPartyWarFog = warFog[unitInfo.nParty];
 
-	const int nClsOldLength = GetSpiralLength( (std::min)( unitInfo.nOldRadius, CAMOUFLAGE_RADIUS ) );
+	// Remove the previously applied radius, even if the unit's override has just changed.
+	const int nCloseRadius =
+			unitInfo.nOldCloseRadius >= 0 ? unitInfo.nOldCloseRadius : GetCloseVisibilityRadius( unitInfo.nOldRadius, -1.0f );
+	const int nClsOldLength = GetSpiralLength( nCloseRadius );
 	for ( int i = 0; i < nClsOldLength; ++i )
 	{
 		if ( unitInfo.visValues.GetData( i ) )
@@ -485,6 +518,18 @@ void CGlobalWarFog::RemoveVisibleTiles( const int nID, SWarForFullUnitInfo &unit
 			}
 		}
 	}
+}
+
+float CGlobalWarFog::GetDetectionRadius( const int nID ) const
+{
+	const auto it = units.find( nID );
+	if ( it == units.end() || it->second.updateFlag == UPD_DELETE_UNIT )
+	{
+		return 0.0f;
+	}
+	// Registered sight includes modifiers and special sights, and excludes embarked observers.
+	return float( GetCloseVisibilityRadius( it->second.GetMaxSightRadius(), it->second.fSpyDiscoveryRange ) *
+	              AI_TILES_IN_VIS_TILE * AI_TILE_SIZE );
 }
 
 void CGlobalWarFog::Segment()
@@ -540,6 +585,44 @@ void CGlobalWarFog::Segment()
 	nAreasCalced = 0;
 }
 
+void CGlobalWarFog::RebuildVisibilityHierarchies()
+{
+	// Keep old saves compatible: summaries are derived, not serialized or checksummed state.
+	visibilityHierarchies.resize( warFog.size() );
+	for ( int party = 0; party < warFog.size(); ++party )
+	{
+		auto &hierarchy = visibilityHierarchies[party];
+		hierarchy.Init( GetSizeX(), GetSizeY() );
+		for ( int y = 0; y < GetSizeY(); ++y )
+		{
+			for ( int x = 0; x < GetSizeX(); ++x )
+			{
+				if ( warFog[party][y][x].nVisible != 0 )
+				{
+					hierarchy.UpdateTile( x, y, true );
+				}
+			}
+		}
+	}
+	scriptVisibilityHierarchy.Init( areasOpenTiles.GetSizeX(), areasOpenTiles.GetSizeY() );
+	for ( int y = 0; y < areasOpenTiles.GetSizeY(); ++y )
+	{
+		for ( int x = 0; x < areasOpenTiles.GetSizeX(); ++x )
+		{
+			if ( IsOpenBySriptArea( x, y ) )
+			{
+				scriptVisibilityHierarchy.UpdateTile( x, y, true );
+			}
+		}
+	}
+}
+
+bool CGlobalWarFog::AreScriptAreasVisible( const int nParty ) const
+{
+	// Preserve the existing single-player reveal scope; multiplayer never reads the local party.
+	return !theDipl.IsNetGame() && theDipl.GetMyParty() == nParty;
+}
+
 bool CGlobalWarFog::IsTileVisible( const SVector &tile, const int nParty ) const
 {
 	if ( theCheats.GetTurnOffWarFog() )
@@ -550,7 +633,7 @@ bool CGlobalWarFog::IsTileVisible( const SVector &tile, const int nParty ) const
 	{
 		return false;
 	}
-	if ( !theDipl.IsNetGame() && IsOpenBySriptArea( tile ) && theDipl.GetMyParty() == nParty )
+	if ( !theDipl.IsNetGame() && IsOpenBySriptArea( tile ) && AreScriptAreasVisible( nParty ) )
 	{
 		return true;
 	}
@@ -568,7 +651,7 @@ bool CGlobalWarFog::IsUnitVisible( const SVector &tile, const int nParty, bool b
 	{
 		return false;
 	}
-	if ( !theDipl.IsNetGame() && IsOpenBySriptArea( tile ) && theDipl.GetMyParty() == nParty )
+	if ( !theDipl.IsNetGame() && IsOpenBySriptArea( tile ) && AreScriptAreasVisible( nParty ) )
 	{
 		return true;
 	}
@@ -581,6 +664,67 @@ bool CGlobalWarFog::IsUnitVisible( const SVector &tile, const int nParty, bool b
 	{
 		return warFog[nParty][tile.y / AI_TILES_IN_VIS_TILE][tile.x / AI_TILES_IN_VIS_TILE].nVisible != 0;
 	}
+}
+
+float CGlobalWarFog::GetNormalizedDistanceToVisibleTerrain( const CVec2 &vPosition,
+                                                            const int nParty,
+                                                            const float fDistanceLimit ) const
+{
+	if ( !IsValidParty( nParty ) || !std::isfinite( fDistanceLimit ) || fDistanceLimit <= 0.0f ||
+	     !std::isfinite( vPosition.x ) || !std::isfinite( vPosition.y ) || nParty >= warFog.size() || GetSizeX() <= 0 ||
+	     GetSizeY() <= 0 )
+	{
+		return 1.0f;
+	}
+
+	const int nTileSize = AI_TILES_IN_VIS_TILE * AI_TILE_SIZE;
+	const double fX = vPosition.x;
+	const double fY = vPosition.y;
+	if ( fX >= 0 && fY >= 0 && fX < double( GetSizeX() ) * nTileSize && fY < double( GetSizeY() ) * nTileSize &&
+	     IsTileVisible( SVector( int( fX / AI_TILE_SIZE ), int( fY / AI_TILE_SIZE ) ), nParty ) )
+	{
+		return 0.0f;
+	}
+
+	double fBestDistanceSquared;
+	if ( theCheats.GetTurnOffWarFog() )
+	{
+		// Fog-off exposes the whole map, including its boundary for outside-map queries.
+		const double fDX = fX - std::clamp( fX, 0.0, double( GetSizeX() ) * nTileSize );
+		const double fDY = fY - std::clamp( fY, 0.0, double( GetSizeY() ) * nTileSize );
+		fBestDistanceSquared = fDX * fDX + fDY * fDY;
+	}
+	else
+	{
+		fBestDistanceSquared = visibilityHierarchies[nParty].FindDistanceSquared(
+				fX, fY, fDistanceLimit, nTileSize, [&]( int x, int y ) { return warFog[nParty][y][x].nVisible != 0; } );
+		if ( fBestDistanceSquared > 0.0 && !scriptAreas.empty() && AreScriptAreasVisible( nParty ) )
+		{
+			// Script reveals have their own finer grid. The nearest point of a union is the nearer result.
+			const double fScriptDistanceSquared = scriptVisibilityHierarchy.FindDistanceSquared(
+					fX, fY, fDistanceLimit, AI_TILE_SIZE, [&]( int x, int y ) { return IsOpenBySriptArea( x, y ); } );
+			fBestDistanceSquared = (std::min)( fBestDistanceSquared, fScriptDistanceSquared );
+		}
+	}
+
+	// Compare squared distances throughout the scan; only the final result needs a square root.
+	return float( (std::min)( 1.0, std::sqrt( fBestDistanceSquared ) / fDistanceLimit ) );
+}
+
+float CGlobalWarFog::GetNormalizedDistanceToVisibleTerrain( const CCommonUnit &unit,
+                                                            const int nParty,
+                                                            const float fDistanceLimit ) const
+{
+	// Validate before indexing the unit's per-party visibility, even for the visible-unit shortcut.
+	if ( !IsValidParty( nParty ) || !std::isfinite( fDistanceLimit ) || fDistanceLimit <= 0.0f )
+	{
+		return 1.0f;
+	}
+	if ( unit.IsVisible( uint8_t( nParty ) ) )
+	{
+		return 0.0f;
+	}
+	return GetNormalizedDistanceToVisibleTerrain( unit.GetCenterPlain(), nParty, fDistanceLimit );
 }
 
 void CGlobalWarFog::ToggleOpenForScriptAreaTiles( const NDb::SScriptArea &scriptArea, bool bOpen )
@@ -612,14 +756,22 @@ void CGlobalWarFog::ToggleOpenForScriptAreaTiles( const NDb::SScriptArea &script
 		{
 			for ( std::vector<SVector>::const_iterator it = tiles.begin(); it != tiles.end(); ++it )
 			{
-				areasOpenTiles.SetData( it->x, it->y );
+				if ( !IsOpenBySriptArea( *it ) )
+				{
+					areasOpenTiles.SetData( it->x, it->y );
+					scriptVisibilityHierarchy.UpdateTile( it->x, it->y, true );
+				}
 			}
 		}
 		else
 		{
 			for ( std::vector<SVector>::const_iterator it = tiles.begin(); it != tiles.end(); ++it )
 			{
-				areasOpenTiles.RemoveData( it->x, it->y );
+				if ( IsOpenBySriptArea( *it ) )
+				{
+					areasOpenTiles.RemoveData( it->x, it->y );
+					scriptVisibilityHierarchy.UpdateTile( it->x, it->y, false );
+				}
 			}
 		}
 	}
@@ -666,11 +818,11 @@ bool CGlobalWarFog::IsTraceable( const SVector &tile1, const SVector &tile2 )
 		return false;
 	}
 	const SVector vOffset = tile2 - tile1;
-	if ( abs( vOffset.x ) < 2 && abs( vOffset.y ) < 2 )
+	if ( std::abs( vOffset.x ) < 2 && std::abs( vOffset.y ) < 2 )
 	{
 		return true;
 	}
-	else if ( abs( vOffset.x ) > GetMaxRadius() || abs( vOffset.y ) > GetMaxRadius() )
+	else if ( std::abs( vOffset.x ) > GetMaxRadius() || std::abs( vOffset.y ) > GetMaxRadius() )
 	{
 		CWarFogTracerInternal<SGetLastVisitor> traceableTracer( this, SGetLastVisitor() );
 		return traceableTracer.TraceRay( tile1, vOffset );

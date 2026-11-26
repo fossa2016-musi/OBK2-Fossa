@@ -67,7 +67,7 @@ void CBuildingSimple::AddSoldier( CSoldier *pUnit )
 {
 	CBuilding::AddSoldier( pUnit );
 
-	if ( GetScenarioTracker()->GetGameType() != IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+	if ( !GetScenarioTracker()->IsMultiplayer() )
 	{
 		ChangePlayer( pUnit->GetPlayer() );
 	}
@@ -184,8 +184,8 @@ CBuildingSimple::CBuildingSimple( const SBuildingRPGStats *pStats,
 #endif
 	//DEBUG}
 
-	if ( GetScenarioTracker()->GetGameType() == IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL &&
-	     theBonusSystem.IsKeyBuilding( _nLinkID ) )
+	// COOP retains MP capture mechanics; only its mission outcome is script-controlled.
+	if ( GetScenarioTracker()->IsMultiplayer() && theBonusSystem.IsKeyBuilding( _nLinkID ) )
 	{
 		if ( !theDipl.IsPlayerExist( nPlayer ) )
 		{
@@ -246,7 +246,7 @@ void CBuildingSimple::Segment()
 		int nNewPlayer = GetPlayer();
 		bool bShouldCount = true;
 
-		if ( GetScenarioTracker()->GetGameType() == IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+		if ( GetScenarioTracker()->IsMultiplayer() )
 		{
 			if ( GetHitPoints() < 0.1f * GetStats()->fMaxHP && GetPlayer() != theDipl.GetNeutralPlayer() )
 			{
@@ -262,8 +262,7 @@ void CBuildingSimple::Segment()
 		{
 			if ( theDipl.GetNParty( GetPlayer() ) == theDipl.GetNeutralParty() )
 			{
-				if ( GetScenarioTracker()->GetGameType() == IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL &&
-				     GetHitPoints() < GetStats()->fMaxHP * 0.9f )
+				if ( GetScenarioTracker()->IsMultiplayer() && GetHitPoints() < GetStats()->fMaxHP * 0.9f )
 				{
 					// Do nothing if in this game mode a neutral key building has less than 90% HP
 				}
@@ -342,8 +341,11 @@ void CBuildingSimple::Segment()
 						}
 					}
 				}
+				// Notify the defending team in multiplayer, or just the owner in single-player.
+				// This filters local feedback only; capture state remains independent of the local player.
 				if ( nNewPlayer != nPlayer && theDipl.GetNParty( nNewPlayer ) != theDipl.GetNParty( nPlayer ) &&
-				     GetPlayer() == theDipl.GetMyNumber() )
+				     ( GetPlayer() == theDipl.GetMyNumber() ||
+				       ( theDipl.IsNetGame() && theDipl.GetNParty( GetPlayer() ) == theDipl.GetMyParty() ) ) )
 				{
 					theFeedBackSystem.AddFeedbackAndForget(
 							nUniqueID, CVec2( GetCenter().x, GetCenter().y ), EFB_KEYBUILDING_ATTACKED, -1 );
@@ -436,8 +438,7 @@ void CBuildingSimple::Segment()
 
 void CBuildingSimple::CheckHitPoints()
 {
-	if ( theBonusSystem.IsKeyBuilding( nLinkID ) &&
-	     GetScenarioTracker()->GetGameType() == IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+	if ( theBonusSystem.IsKeyBuilding( nLinkID ) && GetScenarioTracker()->IsMultiplayer() )
 	{
 		if ( GetHitPoints() < GetStats()->fMaxHP * g_fKeyPointDamageThreshold )
 		{
@@ -469,8 +470,7 @@ void CBuildingSimple::TakeDamage( const float fDamage,
 	if ( theBonusSystem.IsKeyBuilding( nLinkID ) )
 	{
 		float fMinHP = GetMinHP();
-		if ( GetHitPoints() - fDamage < fMinHP &&
-		     GetScenarioTracker()->GetGameType() == IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+		if ( GetHitPoints() - fDamage < fMinHP && GetScenarioTracker()->IsMultiplayer() )
 		{
 			ChangePlayer( theDipl.GetNeutralPlayer() );
 		}
@@ -828,7 +828,7 @@ void CBuilding::AddSoldier( CSoldier *pUnit )
 	bEscaped = false;
 
 	pUnit->SetToSolidPlace();
-	pUnit->ApplyStatsModifier( pStats->pSoldierStatsModifier, true );
+	pUnit->SetStatsModifier( NStatsModifierSource::Building, pStats->pSoldierStatsModifier );
 
 	const float fHP = pUnit->GetHitPoints();
 	if ( fire.Size() < fire.GetReserved() )
@@ -993,7 +993,7 @@ void CBuilding::DelSoldier( CSoldier *pUnit, const bool bFillEmptyFireplace )
 			NI_ASSERT( false, "Wrong slot info of unit" );
 	}
 
-	pUnit->ApplyStatsModifier( pStats->pSoldierStatsModifier, false );
+	pUnit->RemoveStatsModifier( NStatsModifierSource::Building );
 
 	if ( fire.Size() == 0 && medical.Size() == 0 && rest.Size() == 0 )
 	{
@@ -2258,19 +2258,18 @@ void CBuilding::GetRPGStats( struct SAINotifyRPGStats *pStats )
 {
 	CGivenPassabilityStObject::GetRPGStats( pStats );
 	pStats->nSupply = 0;
-	for ( int n = 0; n < turrets.size(); ++n )
+	for ( int n = 0; n < guns.size(); ++n )
 	{
-		if ( turrets[n] && guns[n] )
+		if ( guns[n] && guns[n]->GetNTotalGuns() > 0 )
 		{
-			for ( int i = 0; i < guns[n]->GetNCommonGuns(); ++i )
-			{
-				const SBaseGunRPGStats &pGunStats = guns[n]->GetCommonGunStats( n );
-				SAINotifyRPGStats::SWeaponAmmo ammo;
-				ammo.pStats = pGunStats.pWeapon;
-				ammo.nAmmo = guns[n]->GetNAmmo( n );
-				pStats->ammo.push_back( ammo );
-			}
-			return;
+			// Each slot has one weapon and one ammo pool shared by its shell types.
+			// Its common-gun index is the slot number, so GetNCommonGuns includes holes.
+			const CBasicGun *pGun = guns[n]->GetGun( 0 );
+			SAINotifyRPGStats::SWeaponAmmo ammo;
+			ammo.pStats = pGun->GetWeapon();
+			ammo.nAmmo = pGun->GetNAmmo();
+			ammo.reload = guns[n]->GetReloadInfo( n );
+			pStats->ammo.push_back( ammo );
 		}
 	}
 }

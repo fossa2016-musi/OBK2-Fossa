@@ -151,6 +151,7 @@ void CSoldier::WarFogChanged()
 
 void CSoldier::SetInBuilding( CBuilding *pBuilding )
 {
+	UpdateFormationStatsForInsideType( EOIO_BUILDING );
 	pObjInside = pBuilding;
 	SetMasterOfStreetsBonus( EOIO_BUILDING );
 	eInsideType = EOIO_BUILDING;
@@ -174,12 +175,13 @@ void CSoldier::SetInEntrenchment( CEntrenchment *pEntrenchment )
 {
 	Stop();
 
+	UpdateFormationStatsForInsideType( EOIO_ENTRENCHMENT );
 	pObjInside = pEntrenchment;
 	SetMasterOfStreetsBonus( EOIO_ENTRENCHMENT );
 	eInsideType = EOIO_ENTRENCHMENT;
 
 	// Add bonus
-	ApplyStatsModifier( pEntrenchment->GetUnitBonus(), true );
+	SetStatsModifier( NStatsModifierSource::Trench, pEntrenchment->GetUnitBonus() );
 
 	//	SetVisionAngle( 0 );
 	SAIEntranceUpdate *pUpdate = new SAIEntranceUpdate;
@@ -194,6 +196,7 @@ void CSoldier::SetInEntrenchment( CEntrenchment *pEntrenchment )
 
 void CSoldier::SetInTransport( class CMilitaryCar *pUnit )
 {
+	UpdateFormationStatsForInsideType( EOIO_TRANSPORT );
 	pObjInside = pUnit;
 	SetMasterOfStreetsBonus( EOIO_TRANSPORT );
 	eInsideType = EOIO_TRANSPORT;
@@ -220,6 +223,10 @@ void CSoldier::SetInTransport( class CMilitaryCar *pUnit )
 
 void CSoldier::SetFree()
 {
+	// Preserve the old occupancy while removing the ability's shelter bonus.
+	SetMasterOfStreetsBonus( EOIO_NONE );
+	// Do this before the visibility updates temporarily overwrite eInsideType.
+	UpdateFormationStatsForInsideType( EOIO_NONE );
 	SetVisionAngle( SConsts::STANDART_VIS_ANGLE );
 	//SetSightMultiplier( 1 );
 	SetAngles( 0, 65535 );
@@ -252,12 +259,7 @@ void CSoldier::SetFree()
 			case EOIO_ENTRENCHMENT:
 			{
 				pUpdate->info.nTargetUniqueID = GetEntrenchment()->GetUniqueId();
-				// Remove bonus
-				CEntrenchment *pEntrenchment = dynamic_cast<CEntrenchment *>( pObjInside );
-				if ( pEntrenchment )
-				{
-					ApplyStatsModifier( pEntrenchment->GetUnitBonus(), false );
-				}
+				RemoveStatsModifier( NStatsModifierSource::Trench );
 			}
 			break;
 			case EOIO_TRANSPORT:
@@ -277,8 +279,6 @@ void CSoldier::SetFree()
 		SetSelectable( GetPlayer() == theDipl.GetMyNumber(), true );
 	}
 
-	SetMasterOfStreetsBonus( EOIO_NONE );
-
 	eInsideType = EOIO_NONE;
 	slotInfo.nSlot = -1;
 	WarFogChanged();
@@ -286,23 +286,47 @@ void CSoldier::SetFree()
 	pFormation->SetGeometryPropertiesToSoldier( this, false );
 }
 
+bool CSoldier::UsesFormationStatsModifier( EObjectInsideOf eType ) const
+{
+	if ( eType != EOIO_BUILDING && eType != EOIO_ENTRENCHMENT )
+	{
+		return true;
+	}
+	const IAILogic *pAI = Singleton<IAILogic>();
+	const NDb::SAIGameConsts *pConsts = pAI ? pAI->GetAIConsts() : nullptr;
+	return !pConsts || pConsts->bInfantryFormationModifiersApplyInTrenches;
+}
+
+void CSoldier::ApplyFormationStatsModifier( const NDb::SUnitStatsModifier *pModifier, bool bForward )
+{
+	if ( UsesFormationStatsModifier( eInsideType ) )
+	{
+		SetStatsModifier( NStatsModifierSource::Formation, bForward ? pModifier : nullptr );
+	}
+}
+
+void CSoldier::UpdateFormationStatsForInsideType( EObjectInsideOf eNewInsideType )
+{
+	const bool bWasApplied = UsesFormationStatsModifier( eInsideType );
+	const bool bApply = UsesFormationStatsModifier( eNewInsideType );
+	if ( bWasApplied != bApply && pFormation )
+	{
+		// Use each soldier's actual occupancy, so partly entered squads remain correct.
+		// On exit, restore the current layout, including changes made while sheltered.
+		const auto &geometry = pFormation->GetStats()->formations[pFormation->GetCurrentGeometry()];
+		SetStatsModifier( NStatsModifierSource::Formation, bApply ? geometry.pStatsModifiers.GetPtr() : nullptr );
+	}
+}
+
 void CSoldier::SetMasterOfStreetsBonus( EObjectInsideOf eNewInsideType )
 {
-	if ( const NDb::SUnitSpecialAblityDesc *pSA = GetUnitAbilityDesc( NDb::ABILITY_MASTER_OF_STREETS ) )
+	if ( eNewInsideType == EOIO_NONE )
 	{
-		if ( !pSA->pStatsBonus )
-		{
-			return;
-		}
-
-		if ( eInsideType == EOIO_NONE && eNewInsideType != EOIO_NONE )
-		{
-			ApplyStatsModifier( pSA->pStatsBonus, true );
-		}
-		else if ( eInsideType != EOIO_NONE && eNewInsideType == EOIO_NONE )
-		{
-			ApplyStatsModifier( pSA->pStatsBonus, false );
-		}
+		SetAbilityStatsModifier( NDb::ABILITY_MASTER_OF_STREETS, false );
+	}
+	else if ( eInsideType == EOIO_NONE )
+	{
+		SetAbilityStatsModifier( NDb::ABILITY_MASTER_OF_STREETS, true );
 	}
 }
 
@@ -949,6 +973,8 @@ void CSoldier::Die( const bool fromExplosion, const float fDamage )
 
 void CSoldier::GetFogInfo( SWarFogUnitInfo *pInfo ) const
 {
+	pInfo->fSpyDiscoveryRange = GetStats()->fSpyDiscoveryRange;
+	pInfo->specialSights.clear();
 	if ( !IsInSolidPlace() )
 	{
 		pInfo->bPlane = false;
@@ -1334,10 +1360,17 @@ bool CSoldier::ProcessAreaDamage( const CExplosion *pExpl,
 	const CVec2 vExpl2D( vExpl.x, vExpl.y );
 	const CVec2 vUnitCenter( GetCenterPlain() );
 	const float fDist2 = fabs2( vUnitCenter - vExpl2D );
-	const float fZDiff = fabs( GetVisZ() - vExpl.z );
+	const float fZDiff = std::fabs( GetVisZ() - vExpl.z );
 
 	if ( !IsInBuilding() && !IsInSolidPlace() && fZDiff <= GetStats()->vAABBHalfSize.y )
 	{
+		const IAILogic *pLogic = Singleton<IAILogic>();
+		const NDb::SAIGameConsts *pConsts = pLogic ? pLogic->GetAIConsts() : nullptr;
+		if ( pConsts && pConsts->eAreaDamageSystem == NDb::SAIGameConsts::ResistanceBased )
+		{
+			// Area2 is the infantry radius in the new system. Never retry a failed resistance/cover check.
+			return CAIUnit::ProcessAreaDamage( pExpl, nArmorDir, fRadius, fSmallRadius );
+		}
 		if ( !CAIUnit::ProcessAreaDamage( pExpl, nArmorDir, fRadius, fSmallRadius ) )
 		{
 			const bool bCanUseFallback = IsFree() && !IsLying();

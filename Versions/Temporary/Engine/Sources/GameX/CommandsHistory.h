@@ -1,10 +1,15 @@
 #pragma once
 
+#include "CoopPlayerInfo.h"
 #include "Main/CommandsHistory.hpp"
 #include "MPInterfaceData.h"
 #include "System/Commands.h"
+#include "System/Streams.h"
+
+#include "GameX_export.h"
 
 #include <cstdint>
+#include <string>
 
 #include <zconf.h>
 
@@ -82,6 +87,27 @@ struct SReplayCheckSums
 	}
 };
 
+struct SReplayVersion
+{
+	std::string szGameVersion;
+	uint32_t uDataChecksum = 0;
+
+	static GAMEX_EXPORT SReplayVersion Current();
+
+	bool Matches( const SReplayVersion &other ) const
+	{
+		// An empty version identifies a recording without this metadata. Zero is a valid checksum.
+		return !szGameVersion.empty() && szGameVersion == other.szGameVersion && uDataChecksum == other.uDataChecksum;
+	}
+
+	int operator&( IBinSaver &f )
+	{
+		f.Add( 2, &szGameVersion );
+		f.Add( 3, &uDataChecksum );
+		return 0;
+	}
+};
+
 struct SMultiplayerReplayInfo
 {
 	ZDATA
@@ -145,9 +171,34 @@ struct SMultiplayerReplayInfo
 	// sanitizer build is the main thing the harness does, and those two ids
 	// never match however identical the sources are.
 	std::string szConfiguration;
+	// File-format value: 0 is CLASSIC for older recordings, 1 is COOP.
+	int nMultiplayerMode = 0;
+	uint32_t uScriptCheckSum = 0;
+	// Zero is unfinished, then winner + 1. An absent old chunk must not become a win.
+	int nScriptResult = 0;
+	std::vector<NGameX::SCoopPlayerInfo> coopPlayers;
+	bool bCoopPlayersRecorded = false;
+	// Snapshot of the multiplayer map rules used when the recorded mission started.
+	bool bSpawnStartingUnits = true;
+	bool bAddReinfsWithTimer = true;
+	// -1 marks an old recording whose base bonuses were taken from the playback profile.
+	int nBaseReinforcementBonuses = -1;
+	bool bValidatePlayerReinforcements = false;
+	bool bDisableReinforcementOverride = false;
+	int nOnBaseCaptureReinfPointsGain = 1;
+	int nOnBaseLostReinfPointsLoss = -1;
+	SReplayVersion version;
 
 	ZEND int operator&( IBinSaver &f )
 	{
+		if ( f.IsReading() )
+		{
+			// A missing vector chunk leaves its old value untouched when reusing a record.
+			coopPlayers.clear();
+			bCoopPlayersRecorded = false;
+			// A legacy replay has no version chunk. Clear any stamp from a previous read.
+			version = {};
+		}
 		f.Add( 2, &pMap );
 		f.Add( 3, &slots );
 		f.Add( 4, &nTechLevel );
@@ -164,6 +215,59 @@ struct SMultiplayerReplayInfo
 		f.Add( 15, &szImageId );
 		f.Add( 16, &uMapCheckSum );
 		f.Add( 17, &szConfiguration );
+		f.Add( 18, &nMultiplayerMode );
+		f.Add( 19, &uScriptCheckSum );
+		f.Add( 20, &nScriptResult );
+		f.Add( 21, &coopPlayers );
+		f.Add( 22, &bCoopPlayersRecorded );
+		if ( f.IsReading() && !f.HasChunk( 23 ) )
+		{
+			// Older recordings always included the automatic starting armies.
+			bSpawnStartingUnits = true;
+		}
+		else
+		{
+			f.Add( 23, &bSpawnStartingUnits );
+		}
+		if ( f.IsReading() && !f.HasChunk( 24 ) )
+		{
+			// Older recordings always accrued human multiplayer reinforcement calls over time.
+			bAddReinfsWithTimer = true;
+		}
+		else
+		{
+			f.Add( 24, &bAddReinfsWithTimer );
+		}
+		// Older recordings used the fixed +1/-1 base ownership bonuses.
+		if ( f.IsReading() && !f.HasChunk( 25 ) )
+		{
+			nOnBaseCaptureReinfPointsGain = 1;
+		}
+		else
+		{
+			f.Add( 25, &nOnBaseCaptureReinfPointsGain );
+		}
+		if ( f.IsReading() && !f.HasChunk( 26 ) )
+		{
+			nOnBaseLostReinfPointsLoss = -1;
+		}
+		else
+		{
+			f.Add( 26, &nOnBaseLostReinfPointsLoss );
+		}
+		// Older recordings used the selected nation/tech reinforcement catalogue.
+		f.Add( 27, &bDisableReinforcementOverride );
+		f.Add( 28, &version );
+		if ( f.IsReading() && !f.HasChunk( 29 ) )
+		{
+			nBaseReinforcementBonuses = -1;
+			bValidatePlayerReinforcements = false;
+		}
+		else
+		{
+			f.Add( 29, &nBaseReinforcementBonuses );
+			f.Add( 30, &bValidatePlayerReinforcements );
+		}
 		return 0;
 	}
 
@@ -200,6 +304,19 @@ struct SMultiplayerReplayInfo
 		szImageId = src.szImageId;
 		uMapCheckSum = src.uMapCheckSum;
 		szConfiguration = src.szConfiguration;
+		nMultiplayerMode = src.nMultiplayerMode;
+		uScriptCheckSum = src.uScriptCheckSum;
+		nScriptResult = src.nScriptResult;
+		coopPlayers = src.coopPlayers;
+		bCoopPlayersRecorded = src.bCoopPlayersRecorded;
+		bSpawnStartingUnits = src.bSpawnStartingUnits;
+		bAddReinfsWithTimer = src.bAddReinfsWithTimer;
+		nBaseReinforcementBonuses = src.nBaseReinforcementBonuses;
+		bValidatePlayerReinforcements = src.bValidatePlayerReinforcements;
+		bDisableReinforcementOverride = src.bDisableReinforcementOverride;
+		nOnBaseCaptureReinfPointsGain = src.nOnBaseCaptureReinfPointsGain;
+		nOnBaseLostReinfPointsLoss = src.nOnBaseLostReinfPointsLoss;
+		version = src.version;
 		return *this;
 	}
 };
@@ -236,6 +353,13 @@ class CCommandsHistory : public ICommandsHistory
 	// Also in the save game, so a mission saved and reloaded does not lose
 	// the samples taken before the save and write a truncated replay.
 	SReplayCheckSums recordedCheckSums;
+	// The scenario tracker as the mission started, which a campaign mission
+	// needs to be played back: its starting reinforcements, leaders and
+	// experience come from the career so far, not from the map. Empty for
+	// anything else. Taken in StartNewGame rather than when the replay is
+	// written, because the tracker changes as the mission runs, and in the save
+	// game for the same reason recordedCheckSums is.
+	CMemoryStream trackerStartState;
 
 	ZEND int operator&( IBinSaver &f ) override
 	{
@@ -248,6 +372,7 @@ class CCommandsHistory : public ICommandsHistory
 		f.Add( 8, &replayInfo );
 		f.Add( 9, &dwLastCheckSum );
 		f.Add( 10, &recordedCheckSums );
+		f.Add( 11, &trackerStartState );
 		return 0;
 	}
 
@@ -258,12 +383,17 @@ class CCommandsHistory : public ICommandsHistory
 	                         const CSegmentChecksum &_segmentChecksum );
 	bool IsEntryQualified( int nEntry ) const;
 	const bool SerializeHistory( const std::string &szFileName, const bool bRead );
+	// Ends a playback that reached a segment holding commands this build could not
+	// load, saying where and why, instead of running a simulation that no longer
+	// follows the recording.
+	void StopAtUnloadedCommands( const int nSegment, const int nUnloaded );
 
 public:
 	CCommandsHistory();
 
 	void StartNewGame( const NDb::SMapInfo *_pMap ) override;
 	bool LoadHistory( const std::string &szFileName );
+	void WarnIfReplayOutdated() const;
 	bool SaveReplay( const std::string &szFileName,
 	                 const SB2GameSpecificData &gameDesc,
 	                 const std::vector<SMPSlot> &slots,
@@ -276,6 +406,11 @@ public:
 
 	void AddCommand( const int nSegment, struct IAILogicCommandB2 *pCmd ) override;
 	void ExecuteSegmentCommands( const int nSegment, struct ITransceiver *pTranceiver ) override;
+
+	bool IsPlaybackFinished() const override
+	{
+		return bLoadedHistory && bGameFinished;
+	}
 
 	bool AddChecksumLog( const int nGameTime, const uint32_t ulChecksum, const int nEntry ) override;
 	// Compare one playback sample against what the replay recorded for the same

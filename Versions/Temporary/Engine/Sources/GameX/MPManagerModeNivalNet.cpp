@@ -11,6 +11,7 @@
 #include "Main/MainLoop.h"
 #include "Misc/StrProc.h"
 #include "Misc/Win32Random.h"
+#include "MPConnectionSettings.h"
 #include "MPManagerModeNivalNet.hpp"
 #include "MPPacketTraceLog.h"
 #include "MPTransceiver.h"
@@ -32,21 +33,12 @@
 
 #include <fmt/format.h>
 
-const char *NIVAL_NET_IP = "localhost";
-const int NIVAL_NET_PORT = 4200;
-
 #define HEARTBEAT_PERIOD 5000
 #define GAMES_REFRESH_PERIOD 5000
-static std::wstring s_wszStoredLogin = L"";
-static std::wstring s_wszStoredPassword = L"";
-
 REGISTER_SAVELOAD_CLASS( GAMEX, 0x192444C0, CMPManagerModeNivalNet );
 START_REGISTER( NivalNetGVars )
-// This GVar is here to force it to be saved in user.cfg
-// Do not remove, please
-REGISTER_VAR_EX( "Multiplayer.NivalNet.StoredLogin", NGlobal::VarWStrHandler, &s_wszStoredLogin, L"", STORAGE_USER );
-REGISTER_VAR_EX(
-		"Multiplayer.NivalNet.StoredPassword", NGlobal::VarWStrHandler, &s_wszStoredPassword, L"", STORAGE_USER );
+// Only the user's preference is a regular setting. Credentials live in the OS store.
+REGISTER_VAR( "Multiplayer.NivalNet.RememberLogin", 0, 0, STORAGE_USER );
 FINISH_REGISTER
 
 CMPManagerModeNivalNet::CMPManagerModeNivalNet()
@@ -190,14 +182,15 @@ void CMPManagerModeNivalNet::CheckJoinGameConditions()
 			OnLeaveGame();
 			return;
 		}
-		if ( slots[0].wConnectedTo == slots[nOwnSlot].wConnectedTo )
+		const int nHostSlot = GetSlotByClientID( nHostClientID );
+		if ( nHostSlot >= 0 && slots[nHostSlot].wConnectedTo == slots[nOwnSlot].wConnectedTo )
 		{
 			eState = EGS_GAME_ROOM;
 			SendGameRoomInitMessages();
 		}
 		else
 		{
-			szDebugOut += fmt::format( "Connect( {} != {} )", slots[0].wConnectedTo, slots[nOwnSlot].wConnectedTo );
+			szDebugOut += fmt::format( "Connect( host slot {}, own mask {} )", nHostSlot, slots[nOwnSlot].wConnectedTo );
 		}
 	}
 	DebugTrace( "%s", szDebugOut.c_str() );
@@ -399,7 +392,7 @@ void CMPManagerModeNivalNet::EndGame()
 void CMPManagerModeNivalNet::SetServerGameInfo( SGameInfo *pInfo )
 {
 	pInfo->nID = nGameID;
-	pInfo->nMaxPlayers = slots.size();
+	pInfo->nMaxPlayers = gameDesc.nPlayers;
 	pInfo->nPlayers = nSlotsUsed;
 	pInfo->szMapName = NStr::ToMBCS( GET_TEXT_PRE( gameDesc.pMPMap->, MapName ) );
 	pInfo->szName = szSessionName;
@@ -439,9 +432,9 @@ void CMPManagerModeNivalNet::KickPlayerFromSlot( const int nSlot )
 void CMPManagerModeNivalNet::CreateServerClient()
 {
 	pClient = 0;
-	std::string szNivalNetIP = NStr::ToMBCS( NGlobal::GetVar( "NivalNetIP", NIVAL_NET_IP ) );
-	int nNivalNetPort = NGlobal::GetVar( "NivalNetPort", NIVAL_NET_PORT );
-	pClient = new CServerClient( szNivalNetIP.c_str(), NGlobal::GetVar( "NetGameVersion", 1 ), nNivalNetPort, 30 );
+	// Use the active mod's connection data on login and reconnect, with legacy fallback.
+	const NGameX::SMPConnectionSettings settings = NGameX::GetMPConnectionSettings( NGameX::GetMPConsts() );
+	pClient = new CServerClient( settings.szServerAddress.c_str(), settings.nGameVersion, settings.nServerPort, 30 );
 	CNet::SetTimeOut( 20.0f );
 }
 
@@ -665,16 +658,7 @@ bool CMPManagerModeNivalNet::OnLoginNivalNetMessage( SMPUILoginNivalNetMessage *
 	pClient->SendPacket( pLoginPacket );
 	nMyClientID = -1;
 
-	if ( pMsg->bRememberPassword )
-	{
-		NGlobal::SetVar( "Multiplayer.NivalNet.StoredLogin", pMsg->wszLogin );
-		NGlobal::SetVar( "Multiplayer.NivalNet.StoredPassword", pMsg->wszPassword );
-	}
-	else
-	{
-		NGlobal::SetVar( "Multiplayer.NivalNet.StoredLogin", L"" );
-		NGlobal::SetVar( "Multiplayer.NivalNet.StoredPassword", L"" );
-	}
+	// The login screen persists credentials only after authentication succeeds.
 
 	eState = EGS_LOGGING_IN;
 

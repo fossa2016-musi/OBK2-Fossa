@@ -266,6 +266,7 @@ private:
 
 	bool bScreenLoaded = {};
 	bool bNeedWarFogRecalc = {};
+	bool bCoopResultShown = false; // Local presentation only; never saved or sent to the simulation.
 
 	NTimer::STime nLastStepTime = {};
 
@@ -304,6 +305,12 @@ private:
 	CPtr<IButton> pMinimizeBtn;
 	CPtr<IWindow> pMultifunctionWnd;
 	bool bMultifunctionPanelMinimized = {};
+	// Screen siblings follow the HUD because windows outside their parent cannot receive clicks.
+	CPtr<IButton> pTransferBtn;
+	CPtr<IWindow> pTransferPanel;
+	CPtr<IScrollableContainer> pTransferPlayers;
+	std::vector<int> transferPlayers;
+	bool bTransferPanelOpen = {};
 	CObj<class CMissionUnitFullInfo> pUnitFullInfo;
 	std::vector<CPtr<IButton>> specialSelectBtns;
 
@@ -419,6 +426,11 @@ private:
 	void UpdateActionPanel();
 
 	void UpdateActionButtons();
+	void InitTransferPanel();
+	void UpdateTransferPanel();
+	bool OnTransferToggle();
+	bool OnTransferClose();
+	bool OnTransferPlayer( const std::string &szSender );
 
 	void RegisterActionObservers();
 	bool MsgActionCmd( const SGameMessage &msg, int nAction );
@@ -480,7 +492,6 @@ protected:
 	bool MsgBeginScriptMovieSequence( const SGameMessage &msg );
 	void MsgUpdateMinimapPos( const SGameMessage &msg );
 	void MsgReinfMode( const SGameMessage &msg );
-	void MsgBadWeather( const SGameMessage &msg );
 	void MsgAviaReturns( const SGameMessage &msg );
 	void MsgUserAbilitySlot( const SGameMessage &msg, int nParam );
 	void MsgMultistatePanelMinimize( const SGameMessage &msg );
@@ -493,6 +504,7 @@ protected:
 	void MsgUpdateWinLooseState( const SGameMessage &msg );
 	void MsgMultiplayerWin( const SGameMessage &msg );
 	void MsgMultiplayerLoose( const SGameMessage &msg );
+	void ShowMultiplayerResult( bool bWin );
 	bool MsgOnBeforeMouseMove( const SGameMessage &msg );
 	bool MsgScrollMap( const SGameMessage &msg );
 	void MsgMessageBoxOk( const SGameMessage &msg );

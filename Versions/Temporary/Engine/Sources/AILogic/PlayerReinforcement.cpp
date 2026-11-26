@@ -13,8 +13,11 @@
 #include "SingleReinforcement.h"
 #include "Stats_B2_M1/ReinfUpdates.h"
 #include "System/RandomGen.h"
+#include "Weather.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 
 #include <fmt/format.h>
 
@@ -153,11 +156,15 @@ void CPlayerReinforcement::InitPlayerReinforcement( int _nPlayer,
 		}
 	}
 
-	if ( pTracker->GetGameType() == IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+	// Human COOP slots use MP credits; bots keep their map-authored call and recycle setup.
+	if ( pTracker->IsMultiplayer() && !theDipl.IsAIPlayer( nPlayer ) )
 	{
 		fRecycleTimeCoeff = pTracker->GetRecycleSpeedCoeff( pTracker->GetPlayerSide( nPlayer ) );
-		timeReinfIncrease = curTime + 1000.0f * fRecycleTimeCoeff;
-		pTracker->SetReinforcementXP( nPlayer, NDb::_RT_NONE, ( timeReinfIncrease - curTime ) / 1000.0f );
+		if ( pTracker->GetAddReinfsWithTimer() )
+		{
+			timeReinfIncrease = curTime + 1000.0f * fRecycleTimeCoeff;
+			pTracker->SetReinforcementXP( nPlayer, NDb::_RT_NONE, ( timeReinfIncrease - curTime ) / 1000.0f );
+		}
 	}
 }
 
@@ -243,9 +250,11 @@ CPlayerReinforcement::GetDeployTemplate( const NDb::SReinforcementPosition &posi
 	return pTemplate;
 }
 
-void CPlayerReinforcement::AddCallReinforcementCommand( NDb::EReinforcementType eType, const CVec2 &vPoint )
+void CPlayerReinforcement::AddCallReinforcementCommand( NDb::EReinforcementType eType,
+                                                        const CVec2 &vPoint,
+                                                        bool bGeneralCall )
 {
-	commands.push_back( SCallReinforcementCommand( eType, vPoint ) );
+	commands.push_back( SCallReinforcementCommand( eType, vPoint, bGeneralCall ) );
 }
 
 void CPlayerReinforcement::SendReinforcementToPoint( std::list<std::pair<int, CObjectBase *>> &objects,
@@ -275,7 +284,7 @@ void CPlayerReinforcement::SendReinforcementToPoint( std::list<std::pair<int, CO
 	}
 	if ( !ids.empty() )
 	{
-		const int nGroup = theGroupLogic.GenerateGroupNumber();
+		const int nGroup = theGroupLogic.GenerateSimulationGroupNumber();
 		theGroupLogic.RegisterGroup( ids, nGroup );
 
 		SAIUnitCmd cmd;
@@ -302,7 +311,7 @@ void CPlayerReinforcement::SendReinforcementToPoint( std::list<std::pair<int, CO
 	}
 	if ( !strategicBomberIds.empty() )
 	{
-		const int nGroup = theGroupLogic.GenerateGroupNumber();
+		const int nGroup = theGroupLogic.GenerateSimulationGroupNumber();
 		theGroupLogic.RegisterGroup( strategicBomberIds, nGroup );
 
 		// Called strategic bombers start with a bomb run to the requested point, but player orders can still interrupt it.
@@ -384,7 +393,7 @@ void CPlayerReinforcement::UpdateButtonsAfterCall( const NDb::EReinforcementType
 	{
 		timeToCall = recycleTimes[eType];
 	}
-	if ( GetScenarioTracker()->GetGameType() == IAIScenarioTracker::EGT_SINGLE )
+	if ( !GetScenarioTracker()->IsMultiplayer() || theDipl.IsAIPlayer( nPlayer ) )
 	{
 		if ( theDipl.GetNParty( nPlayer ) == 1 )
 		{
@@ -454,8 +463,8 @@ void CPlayerReinforcement::CallReinforcement( NDb::EReinforcementType eType,
 		else
 		{
 			// Check if the reinforcement has any ships
-			const NDb::SReinforcement *pReinf = pos->second;
-			if ( pReinf->transports.size() == 0 )
+			const NDb::SReinforcement *pPosReinf = pos->second;
+			if ( pPosReinf->transports.size() == 0 )
 			{
 				const auto message = fmt::format( "Reinforcement #{} has no transport ships.", static_cast<int>( eType ) );
 				CONSOLE_BUFFER_LOG( CONSOLE_STREAM_CONSOLE, message.c_str() );
@@ -592,11 +601,43 @@ void CPlayerReinforcement::CallSuperWeapon()
 	}
 }
 
+bool CPlayerReinforcement::CanExecutePlayerOrder( const SCallReinforcementCommand &command ) const
+{
+	const IAIScenarioTracker *pTracker = GetScenarioTracker();
+	if ( !pTracker->IsMissionActive() || !pTracker->IsPlayerPresent( nPlayer ) ||
+	     pTracker->GetPlayerSide( nPlayer ) == 2 || theDipl.IsAIPlayer( nPlayer ) || !CanCallNow() )
+	{
+		return false;
+	}
+
+	const auto pos = reinforcementInfos.find( command.eType );
+	if ( pos == reinforcementInfos.end() || !pos->second )
+	{
+		return false;
+	}
+	const NDb::SReinforcement *pReinf = pos->second;
+	const CAIMap *pMap = GetAIMap();
+	// Check coordinates in world units before range calculations or conversion to integer tiles.
+	if ( !pMap || !pMap->IsPointInside( command.vPoint ) )
+	{
+		return false;
+	}
+	if ( command.eType == NDb::RT_SUPER_WEAPON &&
+	     ( superWeaponState != SWS_WAIT_FOR_CALL || pReinf->entries.empty() || !pReinf->entries[0].pMechUnit ) )
+	{
+		return false;
+	}
+	return theWeather.CanCallPlayerReinforcement( nPlayer, *pReinf );
+}
+
 void CPlayerReinforcement::Segment()
 {
 	// Reinforcement counter recycle
 	IAIScenarioTracker *pScenarioTracker = GetScenarioTracker();
-	if ( pScenarioTracker->GetGameType() == IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+	// The map may reserve reinforcement income for scripts and capture bonuses.
+	// Keep normal call cooldowns and queued reinforcement commands running below.
+	if ( pScenarioTracker->IsMultiplayer() && pScenarioTracker->GetAddReinfsWithTimer() &&
+	     !theDipl.IsAIPlayer( nPlayer ) )
 	{
 		if ( curTime > timeReinfIncrease )
 		{
@@ -612,8 +653,22 @@ void CPlayerReinforcement::Segment()
 
 	CheckReinfButton();
 
+	bool bRejectedPlayerOrder = false;
 	for ( int i = 0; i < commands.size(); ++i )
 	{
+		// Check each order immediately before execution: an earlier order in the same segment can spend the last call.
+		if ( !commands[i].bGeneralCall && pScenarioTracker->GetValidatePlayerReinforcements() &&
+		     !CanExecutePlayerOrder( commands[i] ) )
+		{
+			bRejectedPlayerOrder = true;
+			continue;
+		}
+		// Weather can change after the General queues a call and before this tick creates it.
+		// Its support request remains pending for a later retry; explicit player/script calls are unchanged.
+		if ( commands[i].bGeneralCall && !theWeather.CanCallAviation( nPlayer, commands[i].eType ) )
+		{
+			continue;
+		}
 		if ( commands[i].eType == NDb::RT_SUPER_WEAPON )
 		{
 			vSuperWeaponCallPoint = commands[i].vPoint;
@@ -627,6 +682,11 @@ void CPlayerReinforcement::Segment()
 		}
 	}
 	commands.clear();
+	// Submitting a call disables the local controls. Publish their final state once after a rejected batch.
+	if ( bRejectedPlayerOrder && bReinfButtonEnabled )
+	{
+		UpdateReinfButtonState( true, 0, 0.0f );
+	}
 
 	if ( superWeaponState == SWS_WAIT_FOR_FLY && curTime >= timeSuperWeaponFire )
 	{
@@ -691,10 +751,13 @@ void CPlayerReinforcement::SetRecycleCoeff( const float fNewCoeff )
 		return;
 	}
 
-	if ( GetScenarioTracker()->GetGameType() == IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+	if ( GetScenarioTracker()->IsMultiplayer() && !theDipl.IsAIPlayer( nPlayer ) )
 	{
-		timeReinfIncrease = ( timeReinfIncrease - curTime ) / fRecycleTimeCoeff * fNewCoeff + curTime;
-		GetScenarioTracker()->SetReinforcementXP( nPlayer, NDb::_RT_NONE, ( timeReinfIncrease - curTime ) / 1000.0f );
+		if ( GetScenarioTracker()->GetAddReinfsWithTimer() )
+		{
+			timeReinfIncrease = ( timeReinfIncrease - curTime ) / fRecycleTimeCoeff * fNewCoeff + curTime;
+			GetScenarioTracker()->SetReinforcementXP( nPlayer, NDb::_RT_NONE, ( timeReinfIncrease - curTime ) / 1000.0f );
+		}
 		//DebugTrace( "Recycle Coeff changed from %f to %f", fRecycleTimeCoeff, fNewCoeff );
 		fRecycleTimeCoeff = fNewCoeff;
 		return;
@@ -885,6 +948,13 @@ void CPlayerReinforcement::PlaceInitialUnits()
 
 	this->EnablePosition( pos->first, true );
 
+	// Eligible players still need their first reinforcement entry activated when
+	// the map disables the starting army, so later reinforcement calls remain available.
+	if ( !GetScenarioTracker()->GetSpawnStartingUnits() )
+	{
+		return;
+	}
+
 	const NDb::SReinforcementPosition &positionToDeploy = pos->second.first;
 
 	CDBPtr<NDb::SDeployTemplate> pTemplate = GetDeployTemplate( positionToDeploy, NDb::_RT_NONE ); // Get default template
@@ -904,17 +974,15 @@ void CPlayerReinforcement::GiveReinforcementCalls( int nCalls, bool bResetCounte
 {
 	IAIScenarioTracker *pScenarioTracker = GetScenarioTracker();
 
-	if ( pScenarioTracker->GetGameType() != IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL )
+	if ( !pScenarioTracker->IsMultiplayer() || theDipl.IsAIPlayer( nPlayer ) )
 	{
 		return;
 	}
 
-	if ( NGlobal::GetVar( "multiplayer_flag_calls_bonus", 0 ) != 1 )
+	if ( !pScenarioTracker->GetBaseReinforcementBonuses() )
 	{
 		return;
 	}
-
-	int nOldCalls = pScenarioTracker->GetReinforcementCallsLeft( nPlayer );
 
 	if ( nCalls > 0 )
 	{
@@ -922,10 +990,12 @@ void CPlayerReinforcement::GiveReinforcementCalls( int nCalls, bool bResetCounte
 	}
 	else if ( nCalls < 0 )
 	{
-		pScenarioTracker->DecreaseReinforcementCallsLeft( nPlayer, -nCalls );
+		// INT_MIN cannot be negated; INT_MAX already removes every available credit.
+		const int nMaxCalls = ( std::numeric_limits<int>::max )();
+		pScenarioTracker->DecreaseReinforcementCallsLeft( nPlayer, -(std::max)( nCalls, -nMaxCalls ) );
 	}
 
-	if ( bResetCounter )
+	if ( bResetCounter && pScenarioTracker->GetAddReinfsWithTimer() )
 	{
 		timeReinfIncrease = curTime + 1000 * fRecycleTimeCoeff;
 		pScenarioTracker->SetReinforcementXP( nPlayer, NDb::_RT_NONE, ( timeReinfIncrease - curTime ) / 1000.0f );
@@ -951,9 +1021,15 @@ void CPlayerReinforcement::CheckReinfButton()
 
 	if ( bNoReinfs || bNoPositions )
 	{
-		if ( bReinfButtonEnabled || timeReinfButtonEnable > 0 )
+		// A temporary lack of credits or entry points must not cancel an outstanding player call cooldown.
+		const bool bClearCooldown =
+				!GetScenarioTracker()->GetValidatePlayerReinforcements() || theDipl.IsAIPlayer( nPlayer );
+		if ( bReinfButtonEnabled || ( bClearCooldown && timeReinfButtonEnable > 0 ) )
 		{
-			timeReinfButtonEnable = 0;
+			if ( bClearCooldown )
+			{
+				timeReinfButtonEnable = 0;
+			}
 			UpdateReinfButtonState( false, 0, 0.0f );
 		}
 		return;
@@ -962,7 +1038,7 @@ void CPlayerReinforcement::CheckReinfButton()
 	if ( bNotYetTime )
 	{
 		float fCoeff = 1.0f;
-		if ( GetScenarioTracker()->GetGameType() == IAIScenarioTracker::EGT_SINGLE )
+		if ( !GetScenarioTracker()->IsMultiplayer() || theDipl.IsAIPlayer( nPlayer ) )
 		{
 			fCoeff = fRecycleTimeCoeff;
 		}

@@ -19,6 +19,12 @@
 #include <thread>
 
 const float MIN_PROGRESS_DELTA = 0.001f;
+// Every redraw is a Present that blocks in the driver, and progress steps come in
+// bursts: redrawing on each 0.1% of progress cost Mission Impossible 216 presents and
+// about 0.5 s of a 4.8 s load, nearly all of it in InitAfterMapLoad. The progress bar
+// still takes every update; the screen is presented at most this often (about 30 Hz,
+// 52 presents on that map), and always once progress reaches the end.
+const std::chrono::milliseconds MIN_REDRAW_INTERVAL( 33 );
 
 static int s_nTransitionEffectToMissionDuration = 400;
 static float s_fTransitionEffectToMissionLength = 0.0f; //0.1f;
@@ -294,7 +300,7 @@ void CInterfaceLoadingBase::UpdateInterior()
 		}
 	}
 
-	if ( bUpdated )
+	if ( bUpdated && ( fProgress >= 1.0f || std::chrono::steady_clock::now() - timeLastDraw >= MIN_REDRAW_INTERVAL ) )
 	{
 		Draw();
 	}
@@ -303,6 +309,7 @@ void CInterfaceLoadingBase::UpdateInterior()
 void CInterfaceLoadingBase::Draw()
 {
 	pLoadingScene->Draw();
+	timeLastDraw = std::chrono::steady_clock::now();
 }
 
 void CInterfaceLoadingBase::SetNumSteps( const int nNumSteps )
@@ -513,11 +520,19 @@ void CInterfaceLoadingSingle2D::ShowOnEnterMoveEffect()
 	}
 	GetScreen()->RunStateCommandSequience( "effect_info_panel_on_exit", GetScreen(), pContext, true );
 
+	// Each pass moves the effect on by 10 ms, so each pass should take 10 ms of real time.
+	// Drawing used to come on top of a 10 ms sleep, which stretched the effect's 410 ms to
+	// about 0.5 s. Sleeping until the next 10 ms mark, counted from the start, keeps it at
+	// its length: neither the drawing nor a sleep that overshoots adds up over the passes,
+	// and a pass that falls behind is caught up by the next ones not sleeping.
+	const std::chrono::milliseconds step( 10 );
+	std::chrono::steady_clock::time_point next = std::chrono::steady_clock::now();
 	while ( !IsEffectFinished() )
 	{
-		GetScreen()->Segment( 10 );
+		GetScreen()->Segment( int( step.count() ) );
 		Draw();
-		std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+		next += step;
+		std::this_thread::sleep_until( next );
 	}
 
 	ShowFirstElement();

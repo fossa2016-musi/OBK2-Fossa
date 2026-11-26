@@ -4,7 +4,10 @@
 #include "Misc/2Darray.h"
 #include "System/FreeIDs.h"
 
+#include "AILogic_export.h"
+
 #include <cstdint>
+#include <string>
 
 class CAIUnit;
 class CAviation;
@@ -112,7 +115,7 @@ private:
 public:
 	CUnits() {}
 
-	void Init();
+	AILOGIC_EXPORT void Init();
 
 	void Clear()
 	{
@@ -123,9 +126,9 @@ public:
 	void DelFormation( class CFormation *pFormation );
 
 	// добавить юнит в массив юнитов
-	void AddUnitToUnits( class CAIUnit *pUnit, const int nPlayer, const int nUnitType );
+	AILOGIC_EXPORT void AddUnitToUnits( class CAIUnit *pUnit, const int nPlayer, const int nUnitType );
 	// добавить юнит на карту
-	void AddUnitToMap( class CAIUnit *pUnit );
+	AILOGIC_EXPORT void AddUnitToMap( class CAIUnit *pUnit );
 
 	// убирает юнит отовсюду, но не отдаёт его id
 	void DeleteUnitFromMap( class CAIUnit *pUnit );
@@ -159,7 +162,7 @@ public:
 		return ( bigCell.x >= 0 && bigCell.y >= 0 && bigCell.x < nBigCellsSizeX && bigCell.y < nBigCellsSizeY );
 	}
 
-	void ApplyModifierToAll( const NDb::SUnitStatsModifier *pBonus, const bool bForward );
+	void SetModifierToAll( const std::string &szSource, const NDb::SUnitStatsModifier *pBonus );
 
 	// for debug
 	void CheckCorrectness( const SVector &tile );
@@ -179,3 +182,5 @@ public:
 	friend class CUnitsIter<1, 1>;
 	friend class CUnitsIter<1, 0>;
 };
+
+extern AILOGIC_EXPORT CUnits units;

@@ -4,8 +4,13 @@
 #include "Stats_B2_M1/Actions.h"
 #include "Stats_B2_M1/AnimationType.h"
 #include "Stats_B2_M1/RPGStats.h"
+#include "TransferredUnitExperience.h"
+#include "UnitStatsModifiers.h"
+
+#include "AILogic_export.h"
 
 #include <cstdint>
+#include <string>
 
 class CAntiArtillery;
 class CAIUnitInfoForGeneral;
@@ -73,6 +78,7 @@ class CAIUnit : public CCommonUnit
 	bool bHoldingSector = {};
 	bool bTargetingTrack = {};
 	NDb::EReinforcementType eReinforcementType = {};
+	CTransferredUnitExperience transferredExperience;
 	bool bRestInside = {}; // mech unit inside mech unit
 	SUnitProfile unitProfile;
 	std::list<CPtr<CAIUnit>> targetsCache;
@@ -84,7 +90,7 @@ protected:
 	CObjectBase *pObjInside = {};
 
 private:
-	CPtr<NDb::SUnitStatsModifier> pStatsModifiers;
+	CUnitStatsModifiers statsModifiers;
 
 	CPtr<CExecutorUnitBonus> pShootInMovementExecutor;
 	bool bIgnoreAABBCoeff = {};
@@ -98,7 +104,8 @@ private:
 	const SAINotifyHitInfo::EHitType ProcessExactHit( const SRect &combatRect,
 	                                                  const CVec2 &explCoord,
 	                                                  const int nRandPiercing,
-	                                                  const int nRandArmor ) const;
+	                                                  const int nRandArmor,
+	                                                  const class CExplosion *pExpl ) const;
 	// sends to general request according to units's current state; quite slow.
 	void UpdateUnitsRequestsForResupply();
 	const NDb::SAmphibianStats *GetAmphibianStats() const;
@@ -364,7 +371,7 @@ public:
 
 	// вероятность, с которой нанесётся damage при попадании
 	virtual const float GetCover() const;
-	virtual bool IsSavedByCover() const;
+	virtual bool IsSavedByCover( const class CExplosion *pExpl = nullptr ) const;
 
 	class CTurret *GetTurret( const int nTurret ) const override
 	{
@@ -404,12 +411,24 @@ public:
 		return fCamoflage < 1.0f;
 	}
 
-	//Camouflage needs to be removed, probably. Is made obsolete by the following method:
-	void ApplyStatsModifier( const NDb::SUnitStatsModifier *pModifier, const bool bForward );
+	// Each source has one active modifier; setting it again replaces that source's contribution.
+	AILOGIC_EXPORT void SetStatsModifier( const std::string &szSource, const NDb::SUnitStatsModifier *pModifier );
+
+	void RemoveStatsModifier( const std::string &szSource )
+	{
+		SetStatsModifier( szSource, nullptr );
+	}
+
+	const NDb::SUnitStatsModifier *FindStatsModifier( const std::string &szSource ) const
+	{
+		return statsModifiers.Find( szSource );
+	}
+
+	AILOGIC_EXPORT void SetAbilityStatsModifier( NDb::EUnitSpecialAbility eAbility, bool bActive );
 
 	const NDb::SUnitStatsModifier *GetStatsModifier() const
 	{
-		return pStatsModifiers;
+		return statsModifiers.GetCombined();
 	}
 
 	bool IsInWater() const;
@@ -426,6 +445,25 @@ public:
 
 	// сменить дипломатию с корректным update в units
 	void ChangePlayer( const uint8_t cPlayer ) override;
+	void PrepareTransfer( int nTargetPlayer );
+	void UpdateTransferredExperience();
+
+	CCommonUnit *GetContainingUnit() const
+	{
+		// Unloaded soldiers can retain pObjInside until saving. Check their actual inside state,
+		// or the separate mechanical-cargo flag, before following that potentially stale pointer.
+		if ( !bRestInside && IsFree() )
+		{
+			return nullptr;
+		}
+		// Buildings and trenches are not transferable, but a passenger must stay with its carrier.
+		return dynamic_cast<CCommonUnit *>( pObjInside );
+	}
+
+	bool HasTransferredExperience() const
+	{
+		return transferredExperience.IsTransferred();
+	}
 
 	// просто поставить другую дипломатию
 	void SetPlayer( const uint8_t cPlayer )
@@ -478,6 +516,10 @@ public:
 	virtual void RemoveAmbush();
 
 	virtual void GetFogInfo( struct SWarFogUnitInfo *pInfo ) const;
+	bool HasSpecialSights() const;
+	AILOGIC_EXPORT bool IsAggressiveAttacker() const;
+	AILOGIC_EXPORT bool UsesAggressiveTargeting() const;
+	AILOGIC_EXPORT bool BlocksLooseAirAttacks() const;
 	void GetShootAreas( struct SShootAreas *pShootAreas, int *pnAreas ) const override;
 	void WarFogChanged() override;
 
@@ -740,7 +782,7 @@ public:
 
 	void GetEntranceStateInfo( struct SAINotifyEntranceState *pInfo ) const override;
 	bool IsRestInside() const;
-	void SetRestInside( const bool bInside, CAIUnit *pTransport );
+	AILOGIC_EXPORT void SetRestInside( const bool bInside, CAIUnit *pTransport );
 
 	const bool
 	CanShootInMovement() override; // For aviation and ShootInMovement special ability (shoot from priority-0 guns)

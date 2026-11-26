@@ -41,6 +41,7 @@ enum EPacket
 	TRY_SHORTCUT,
 	NOP,
 	KICK,
+	NORMAL_BUNDLE, // Negotiated direct-peer format: at most two stream blocks.
 };
 
 void GetNOPStream( CMemoryStream *pNOP )
@@ -105,34 +106,17 @@ bool CSendPacket::bLastPacket;
 
 // packet to/from stream
 
-static bool CanReadPacket( CRingBuffer<N_STREAM_BUFFER> &buf )
+static bool WritePacket( std::list<CMemoryStream> *pDst, CMemoryStream &pkt )
 {
-	if ( buf.GetSize() < 1 )
+	if ( pkt.GetSize() <= 0 || pkt.GetSize() > N_MAX_FRAME_SIZE )
 	{
 		return false;
 	}
-	int nSize = 0;
-	buf.Peek( &nSize, 1 );
-	// Short frames have only a one-byte header, including the final segment marker.
-	const int nHeaderSize = ( nSize & 1 ) ? 1 : 4;
-	if ( buf.GetSize() < nHeaderSize )
-	{
-		return false;
-	}
-	buf.Peek( &nSize, nHeaderSize );
-	nSize >>= 1;
-	if ( nSize >= 0 && nSize <= buf.GetSize() - nHeaderSize )
-	{
-		return true;
-	}
-	return false;
-}
-
-static void WritePacket( std::list<CMemoryStream> *pDst, CMemoryStream &pkt )
-{
-	NI_ASSERT( pkt.GetSize() < N_STREAM_BUFFER - 1000, fmt::format( "Wrong memory stream size ({})", pkt.GetSize() ) );
 	CMemoryStream &b = pDst->emplace_back();
-	int nSize = pkt.GetSize();
+	uint32_t nSize = pkt.GetSize();
+	// Exact allocation avoids the generic stream growth doubling a maximum
+	// payload plus its header past the signed size range.
+	b.SetSizeDiscard( nSize + ( nSize >= 128 ? 4 : 1 ) );
 	if ( nSize >= 128 )
 	{
 		nSize <<= 1;
@@ -145,20 +129,7 @@ static void WritePacket( std::list<CMemoryStream> *pDst, CMemoryStream &pkt )
 		b.Write( &nSize, 1 );
 	}
 	b.Write( pkt.GetBuffer(), pkt.GetSize() );
-}
-
-static void ReadPacket( CRingBuffer<N_STREAM_BUFFER> &src, CMemoryStream *pDst )
-{
-	NI_ASSERT( CanReadPacket( src ), "Can't read a packet" );
-	int nSize = 0;
-	src.Read( &nSize, 1 );
-	if ( ( nSize & 1 ) == 0 )
-	{
-		src.Read( ( (char *)&nSize ) + 1, 3 );
-	}
-	nSize >>= 1;
-	pDst->SetSizeDiscard( nSize );
-	src.Read( pDst->GetBufferForWrite(), nSize );
+	return true;
 }
 
 // ************************************************************************************************************************ //
@@ -362,7 +333,8 @@ bool CNetDriver::SendBroadcast( const CMemoryStream &_pkt )
 {
 	std::lock_guard criticalSectionLock( netDriverCriticalSection );
 
-	if ( state != ACTIVE )
+	// P2P adds a type byte and a four-byte broadcast sequence number.
+	if ( state != ACTIVE || _pkt.GetSize() > N_MAX_FRAME_SIZE - 5 )
 	{
 		return false;
 	}
@@ -379,6 +351,11 @@ bool CNetDriver::SendBroadcast( const CMemoryStream &_pkt )
 bool CNetDriver::SendDirect( int nClient, const CMemoryStream &_pkt )
 {
 	std::lock_guard criticalSectionLock( netDriverCriticalSection );
+	// Check before the P2P type byte is added or the encoded length can overflow.
+	if ( _pkt.GetSize() > N_MAX_FRAME_SIZE - 1 )
+	{
+		return false;
+	}
 	CMemoryStream pkt = _pkt;
 
 	// CRAP{ for traffic measurement
@@ -555,31 +532,79 @@ void CNetDriver::ProcessLogin( const CNodeAddress &addr, CBitStream &bits )
 	}
 }
 
-void CNetDriver::ProcessNormal( const CNodeAddress &addr, CBitStream &bits )
+void CNetDriver::SetPeerTransport( int nClientID, bool bReceiveBundles, bool bSendBundles )
 {
+	std::lock_guard criticalSectionLock( netDriverCriticalSection );
+	if ( SPeer *peer = GetClient( nClientID ) )
+	{
+		peer->bReceiveBundles = bReceiveBundles;
+		peer->bSendBundles = bSendBundles && bReceiveBundles;
+	}
+}
+
+void CNetDriver::ProcessNormal( const CNodeAddress &addr, CBitStream &bits, int nSize, bool bBundled )
+{
+	// Validate the entire datagram before accepting its ACKs or stream bytes.
+	// CBitStream's release build does not bounds-check reads.
+	if ( nSize < 12 + ( bBundled ? 1 : 5 ) )
+	{
+		return;
+	}
+	const unsigned char *bytes = bits.GetCurrentPtr();
+	const unsigned count = bBundled ? bytes[12] : 1;
+	if ( count < 1 || count > 2 )
+	{
+		return;
+	}
+	int offset = 12 + ( bBundled ? 1 : 0 );
+	bool hasData = false;
+	for ( unsigned i = 0; i < count; ++i )
+	{
+		if ( offset + 5 > nSize || offset + 5 + bytes[offset + 4] > nSize )
+		{
+			return;
+		}
+		hasData = hasData || bytes[offset + 4] != 0;
+		offset += 5 + bytes[offset + 4];
+	}
+	if ( offset != nSize )
+	{
+		return;
+	}
 	CP2PTracker::UCID clientID = -1;
-	bits.Read( &clientID, sizeof( clientID ) );
+	bits.Read( clientID );
 	if ( !p2p.IsActive( clientID ) )
 	{
 		return;
 	}
-	SPeer *pPeer = GetClient( clientID );
-	if ( pPeer )
+	SPeer *peer = GetClient( clientID );
+	if ( !peer || ( bBundled && !peer->bReceiveBundles ) )
 	{
-		pPeer->currentAddr = addr;
-		pPeer->bTryShortcut = false;
-		std::vector<PACKET_ID> acked;
-		NI_ASSERT( pPeer->data.CanReadMsg(), "data polling is not perfect" ); // data polling is not perfect
-		if ( pPeer->data.CanReadMsg() && pPeer->acks.ReadAcks( &acked, bits ) )
-		{
-			pPeer->data.ReadMsg( bits );
-			pPeer->data.Commit( acked );
-			PollMessages( pPeer );
-		}
+		return;
 	}
-	else
+	peer->currentAddr = addr;
+	peer->bTryShortcut = false;
+	std::vector<PACKET_ID> acknowledged;
+	const bool canReceive = !hasData || peer->data.CanReadMsg( count );
+	const bool fresh = peer->acks.ReadAcks( &acknowledged, bits, canReceive );
+	peer->data.Commit( acknowledged );
+	if ( hasData && canReceive )
 	{
-		//if (pCSLog) (*pCSLog) << "normal packet from non client received from " << addr.GetFastName() << endl;
+		// Duplicates must elicit another ACK if the preceding ACK was lost.
+		peer->acks.RequestAck();
+	}
+	if ( fresh && hasData )
+	{
+		if ( bBundled )
+		{
+			unsigned char ignoredCount;
+			bits.Read( ignoredCount );
+		}
+		for ( unsigned i = 0; i < count; ++i )
+		{
+			peer->data.ReadMsg( bits );
+		}
+		PollMessages( peer );
 	}
 }
 
@@ -603,7 +628,10 @@ void CNetDriver::ProcessIncomingMessages()
 		switch ( cmd )
 		{
 			case NORMAL:
-				ProcessNormal( addr, bits );
+				ProcessNormal( addr, bits, pkts.GetSize() - 1 );
+				break;
+			case NORMAL_BUNDLE:
+				ProcessNormal( addr, bits, pkts.GetSize() - 1, true );
 				break;
 			case LOGIN:
 				ProcessLogin( addr, bits );
@@ -691,11 +719,12 @@ void CNetDriver::ProcessIncomingMessages()
 
 void CNetDriver::StepInactive()
 {
-	std::vector<CNodeAddress> dest;
-	CNodeAddress broadcast;
-	pLinks->MakeBroadcastAddr( &broadcast, nGamePort );
-	if ( serverInfo.CanSendRequest( broadcast, &dest ) )
+	// The broadcast addresses are worked out only when a request is due: this
+	// runs every millisecond, and they come from enumerating the interfaces.
+	if ( serverInfo.CanSendRequest() )
 	{
+		std::vector<CNodeAddress> dest;
+		pLinks->MakeBroadcastAddrs( &dest, nGamePort );
 		for ( int i = 0; i < dest.size(); ++i )
 		{
 			CSendPacket pkt( dest[i], REQUEST_SERVER_INFO, pLinks );
@@ -775,25 +804,69 @@ void CNetDriver::AddOutputMessage( EMessage msg,
 	}
 }
 
+void CNetDriver::RejectFrame( SPeer *pPeer )
+{
+	// An invalid length cannot be resynchronized in this byte stream. Publish
+	// the ordinary connection failure instead of keeping a permanently full ring.
+	pPeer->bInvalidFrame = true;
+	DebugTrace( "Invalid network frame from client %u", pPeer->clientID );
+	p2p.KickClient( pPeer->clientID, bIsBroadcast );
+}
+
 void CNetDriver::PollMessages( SPeer *pPeer )
 {
 	// seek for packets through incoming traffic
 	// Drain complete frames before a following LOGOUT can retire this connection.
-	for ( ;; )
+	while ( !pPeer->bInvalidFrame )
 	{
 		// Closing an out-of-order gap can fill the ring before all acknowledged
-		// blocks fit. Each consumed frame makes room for the remaining blocks.
+		// blocks fit. Consume partial frames too, including frames larger than it.
 		pPeer->data.PumpIncoming();
-		if ( !CanReadPacket( pPeer->data.channelInBuf ) )
+		auto &input = pPeer->data.channelInBuf;
+		if ( pPeer->nIncomingPacketSize < 0 )
+		{
+			uint32_t nEncodedSize = 0;
+			if ( input.Peek( &nEncodedSize, 1 ) == 0 )
+			{
+				break;
+			}
+			const int nHeaderSize = ( nEncodedSize & 1 ) ? 1 : 4;
+			if ( input.GetSize() < nHeaderSize )
+			{
+				break;
+			}
+			input.Read( &nEncodedSize, nHeaderSize );
+			const uint32_t nSize = nEncodedSize >> 1;
+			// Every P2P frame has at least a type byte. Reject negative legacy
+			// lengths without converting them to a huge allocation or stalled read.
+			if ( nSize == 0 || nSize > N_MAX_FRAME_SIZE )
+			{
+				RejectFrame( pPeer );
+				return;
+			}
+			pPeer->nIncomingPacketSize = nSize;
+		}
+		CMemoryStream &pkt = pPeer->incomingPacket;
+		const int nReceived = pkt.GetSize();
+		const int nRead = (std::min)( input.GetSize(), pPeer->nIncomingPacketSize - nReceived );
+		if ( nRead == 0 )
 		{
 			break;
 		}
-		CMemoryStream pkt;
-		ReadPacket( pPeer->data.channelInBuf, &pkt );
+		// Allocate only bytes actually received, not the advertised frame size.
+		pkt.SetSize( nReceived + nRead );
+		input.Read( pkt.GetBufferForWrite() + nReceived, nRead );
+		if ( pkt.GetSize() != pPeer->nIncomingPacketSize )
+		{
+			continue;
+		}
 #ifdef LOG
 		cout << "receive packet from " << pPeer->addr.GetFastName() << " size=" << pkt.GetSize() << endl;
 #endif
+		pkt.Seek( 0 );
 		p2p.ProcessPacket( pPeer->clientID, pkt, bIsBroadcast );
+		pkt.SetSizeDiscard( 0 );
+		pPeer->nIncomingPacketSize = -1;
 	}
 }
 
@@ -868,13 +941,17 @@ void CNetDriver::StepActive( float fDeltaTime )
 	ProcessP2PMessages();
 
 	// form output packets
+	std::vector<CP2PTracker::UCID> invalidFrames;
 	for ( int pi = 0; pi < p2p.packets.size(); ++pi )
 	{
 		CP2PTracker::SPacket &p = p2p.packets[pi];
 		SPeer *pPeer = GetClient( p.addr );
 		if ( pPeer )
 		{
-			WritePacket( &pPeer->data.outList, p.pkt );
+			if ( !WritePacket( &pPeer->data.outList, p.pkt ) )
+			{
+				invalidFrames.push_back( pPeer->clientID );
+			}
 
 #ifdef LOG
 			cout << "output packet to " << p.addr.GetFastName() << " size=" << p.pkt.GetSize() << endl;
@@ -888,6 +965,15 @@ void CNetDriver::StepActive( float fDeltaTime )
 		}
 	}
 	p2p.packets.resize( 0 );
+	// Kicking can enqueue P2P control messages, so do it after consuming the
+	// outgoing vector instead of invalidating the frame currently being inspected.
+	for ( CP2PTracker::UCID clientID : invalidFrames )
+	{
+		if ( SPeer *pPeer = GetClient( clientID ) )
+		{
+			RejectFrame( pPeer );
+		}
+	}
 
 	int nKicksLeft = 5; // limit the number of timeout kicks per step
 	// send updates & check for timeouts
@@ -905,43 +991,71 @@ void CNetDriver::StepActive( float fDeltaTime )
 	{
 		if ( p2p.IsActive( it->second.clientID ) )
 		{
-			if ( it->second.acks.CanSend() && ( it->second.data.HasOutData() || it->second.acks.NeedSend() ) &&
-			     it->second.fTimeToSendData <= 0 )
+			SPeer &peer = it->second;
+			peer.fTimeToSendData -= fDeltaTime;
+			const bool hasData = peer.data.HasOutData() || ( peer.bSendBundles && peer.data.HasRedundantData() );
+			const bool sendData = hasData && peer.acks.CanSend() && peer.fTimeToSendData <= 0;
+			if ( !sendData && !peer.acks.AckDue() && !peer.acks.NeedSend() )
 			{
-				it->second.fTimeToSendData = MIN_TIME_BETWEEN_PACKETS_PER_PEER;
-				if ( it->second.bTryShortcut )
+				continue;
+			}
+			if ( sendData && peer.bTryShortcut )
+			{
+				for ( int k = 0;; ++k )
 				{
-					for ( int k = 0; 1; ++k )
+					CNodeAddress destination;
+					if ( !peer.addrInfo.localAddress.GetAddress( k, &destination ) )
 					{
-						CNodeAddress dest;
-						if ( !it->second.addrInfo.localAddress.GetAddress( k, &dest ) )
-						{
-							break;
-						}
-						CSendPacket pkt( dest, TRY_SHORTCUT, login.GetSelfClientID(), pLinks );
-						pkt.GetBits()->Write( login.GetUniqueServerID() );
+						break;
 					}
+					CSendPacket packet( destination, TRY_SHORTCUT, login.GetSelfClientID(), pLinks );
+					packet.GetBits()->Write( login.GetUniqueServerID() );
 				}
-
-				PACKET_ID pktID;
+			}
+			// Even two full blocks produce only 534 UDP payload bytes. Count both
+			// against the congestion window; redundant bytes are not free capacity.
+			unsigned char body[521];
+			CBitStream bodyBits( body, CBitStream::write, sizeof( body ) );
+			const PACKET_ID id = peer.acks.GetNextPacketID();
+			const bool bundled = sendData && peer.bSendBundles;
+			int units = 0;
+			if ( sendData )
+			{
+				peer.fTimeToSendData = MIN_TIME_BETWEEN_PACKETS_PER_PEER;
+				if ( bundled )
 				{
-					CSendPacket pkt( it->second.currentAddr, NORMAL, login.GetSelfClientID(), pLinks );
-					pktID = it->second.acks.WrtieAcks( pkt.GetBits(), PACKET_SIZE ); // CRAP - packet size limits??
-					it->second.data.WriteMsg( pktID, pkt.GetBits(), PACKET_SIZE );
+					units = peer.data.WriteBundle( id, &bodyBits, peer.acks.CanSend( 2 ) );
 				}
-
-				if ( !CSendPacket::GetResult() )
+				else
 				{
-					it->second.acks.PacketLost( pktID );
-					std::vector<PACKET_ID> roll;
-					roll.push_back( pktID );
-					it->second.data.Rollback( roll );
-					break;
+					peer.data.WriteMsg( id, &bodyBits, PACKET_SIZE );
+					units = body[4] != 0 ? 1 : 0;
 				}
 			}
 			else
 			{
-				it->second.fTimeToSendData -= fDeltaTime;
+				// A legacy zero-length block is also understood by the existing server.
+				// ACK-only packets bypass the data window/pacer and never request ACKs.
+				peer.data.Erase( { id } );
+				bodyBits.Write( uint32_t( 0 ) );
+				bodyBits.Write( static_cast<unsigned char>( 0 ) );
+			}
+			{
+				CSendPacket packet( peer.currentAddr, bundled ? NORMAL_BUNDLE : NORMAL, login.GetSelfClientID(), pLinks );
+				peer.acks.WrtieAcks( packet.GetBits(), PACKET_SIZE, units );
+				packet.GetBits()->Write( body, static_cast<unsigned>( bodyBits.GetCurrentPtr() - body ) );
+			}
+			if ( !CSendPacket::GetResult() )
+			{
+				if ( units )
+				{
+					peer.acks.PacketLost( id );
+					peer.data.Rollback( { id } );
+					peer.data.Erase( { id } );
+				}
+				// Retry a failed ACK without a tight socket-error loop.
+				peer.acks.RequestAck();
+				break;
 			}
 		}
 	}
@@ -1140,16 +1254,27 @@ const float CNetDriver::GetTimeSinceLastRecv( const int nClientID )
 
 const std::string CNetDriver::GetIP( const int nClientID )
 {
-	std::lock_guard criticalSectionLock( netDriverCriticalSection );
-	CPeerList::iterator iter = clients.find( nClientID );
-	return iter == clients.end() ? 0 : iter->second.currentAddr.GetIP();
+	CNodeAddress address;
+	return TryGetPeerAddress( nClientID, &address ) ? address.GetIP() : std::string();
 }
 
 const int CNetDriver::GetPort( const int nClientID )
 {
+	CNodeAddress address;
+	return TryGetPeerAddress( nClientID, &address ) ? address.GetPort() : 0;
+}
+
+bool CNetDriver::TryGetPeerAddress( int nClientID, CNodeAddress *pAddress ) const
+{
+	// A logout on the worker thread can retire the peer while the game configures probes.
 	std::lock_guard criticalSectionLock( netDriverCriticalSection );
-	CPeerList::iterator iter = clients.find( nClientID );
-	return iter == clients.end() ? 0 : iter->second.currentAddr.GetPort();
+	const auto it = clients.find( nClientID );
+	if ( it == clients.end() )
+	{
+		return false;
+	}
+	*pAddress = it->second.currentAddr;
+	return true;
 }
 
 void CNetDriver::PauseNet()

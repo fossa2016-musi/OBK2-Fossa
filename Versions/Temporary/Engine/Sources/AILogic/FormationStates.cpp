@@ -109,6 +109,11 @@ CFormationStatesFactory *CFormationStatesFactory::Instance()
 bool CFormationStatesFactory::CanCommandBeExecuted( CAICommand *pCommand )
 {
 	const EActionCommand &cmdType = pCommand->ToUnitCmd().nCmdType;
+	// Survivors can lose the public dig-in ability, but must always be able to leave existing cover.
+	if ( cmdType == ACTION_MOVE_LEAVE_SELF_ENTRENCH )
+	{
+		return true;
+	}
 	return (
 			cmdType == ACTION_COMMAND_MOVE_TO || cmdType == ACTION_COMMAND_ROTATE_TO || cmdType == ACTION_COMMAND_ENTER ||
 			cmdType == ACTION_COMMAND_IDLE_BUILDING || cmdType == ACTION_COMMAND_IDLE_TRENCH ||
@@ -306,8 +311,7 @@ IUnitState *CFormationStatesFactory::ProduceState( CQueueUnit *pObj, CAICommand 
 			          !pCommand->IsFromAI() ) // сначала выйти из TankPit, потом поехать куда послали
 			{
 				theGroupLogic.InsertUnitCommand( pCommand->ToUnitCmd(), pFormation );
-				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ),
-				                                 pFormation );
+				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), pFormation );
 			}
 			else
 			{
@@ -331,8 +335,7 @@ IUnitState *CFormationStatesFactory::ProduceState( CQueueUnit *pObj, CAICommand 
 			if ( pFormation->IsInTankPit() )
 			{
 				theGroupLogic.InsertUnitCommand( pCommand->ToUnitCmd(), pFormation );
-				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ),
-				                                 pFormation );
+				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), pFormation );
 			}
 			else
 			{
@@ -346,8 +349,7 @@ IUnitState *CFormationStatesFactory::ProduceState( CQueueUnit *pObj, CAICommand 
 			if ( pFormation->IsInTankPit() )
 			{
 				theGroupLogic.InsertUnitCommand( pCommand->ToUnitCmd(), pFormation );
-				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ),
-				                                 pFormation );
+				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), pFormation );
 			}
 			else
 			{
@@ -431,8 +433,7 @@ IUnitState *CFormationStatesFactory::ProduceState( CQueueUnit *pObj, CAICommand 
 			if ( pFormation->IsInTankPit() )
 			{
 				theGroupLogic.InsertUnitCommand( pCommand->ToUnitCmd(), pFormation );
-				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ),
-				                                 pFormation );
+				theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), pFormation );
 			}
 			else
 			{
@@ -647,8 +648,7 @@ IUnitState *CFormationStatesFactory::ProduceState( CQueueUnit *pObj, CAICommand 
 				if ( pFormation->IsInTankPit() )
 				{
 					theGroupLogic.InsertUnitCommand( pCommand->ToUnitCmd(), pFormation );
-					theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_COMMAND_ENTRENCH_SELF, VNULL2, PARAM_ABILITY_OFF ),
-					                                 pFormation );
+					theGroupLogic.InsertUnitCommand( SAIUnitCmd( ACTION_MOVE_LEAVE_SELF_ENTRENCH ), pFormation );
 				}
 				else
 				{
@@ -1152,9 +1152,9 @@ ETryStateInterruptResult CFormationEnterBuildingState::TryInterruptState( class 
 		}
 		else
 		{
-			for ( int i = 0; i < pFormation->Size(); ++i )
+			for ( int nUnit = 0; nUnit < pFormation->Size(); ++nUnit )
 			{
-				theGroupLogic.UnitCommand( SAIUnitCmd( ACTION_COMMAND_STOP ), ( *pFormation )[i], false );
+				theGroupLogic.UnitCommand( SAIUnitCmd( ACTION_COMMAND_STOP ), ( *pFormation )[nUnit], false );
 			}
 
 			if ( IsValidObj( pBuilding ) )
@@ -1239,10 +1239,10 @@ bool CFormationEnterEntrenchmentState::IsAnyPartCloseToEntrenchment() const
 	while ( i < pFormation->Size() )
 	{
 		const CVec2 vSoldierCenter = ( *pFormation )[i]->GetCenterPlain();
-		CVec2 vClosestPoint;
-		pEntrenchment->GetClosestPoint( vSoldierCenter, &vClosestPoint );
+		CVec2 vSoldierClosestPoint;
+		pEntrenchment->GetClosestPoint( vSoldierCenter, &vSoldierClosestPoint );
 
-		if ( fabs2( vClosestPoint - vSoldierCenter ) < fFormationRadius2 )
+		if ( fabs2( vSoldierClosestPoint - vSoldierCenter ) < fFormationRadius2 )
 		{
 			return true;
 		}
@@ -1381,9 +1381,9 @@ ETryStateInterruptResult CFormationEnterEntrenchmentState::TryInterruptState( cl
 		}
 		else
 		{
-			for ( int i = 0; i < pFormation->Size(); ++i )
+			for ( int nUnit = 0; nUnit < pFormation->Size(); ++nUnit )
 			{
-				theGroupLogic.UnitCommand( SAIUnitCmd( ACTION_COMMAND_STOP ), ( *pFormation )[i], false );
+				theGroupLogic.UnitCommand( SAIUnitCmd( ACTION_COMMAND_STOP ), ( *pFormation )[nUnit], false );
 			}
 			pFormation->SetCommandFinished();
 
@@ -2306,9 +2306,9 @@ ETryStateInterruptResult CFormationEnterTransportState::TryInterruptState( class
 		}
 		else
 		{
-			for ( int i = 0; i < pFormation->Size(); ++i )
+			for ( int nUnit = 0; nUnit < pFormation->Size(); ++nUnit )
 			{
-				theGroupLogic.UnitCommand( SAIUnitCmd( ACTION_COMMAND_STOP ), ( *pFormation )[i], false );
+				theGroupLogic.UnitCommand( SAIUnitCmd( ACTION_COMMAND_STOP ), ( *pFormation )[nUnit], false );
 			}
 
 			pTransport->Unlock();
@@ -3015,9 +3015,9 @@ void CFormationFormState::Segment()
 
 		// раздать команду всем
 		SAIUnitCmd waitCmd( ACTION_COMMAND_WAIT_TO_FORM, pMainSoldier->GetUniqueId(), 0.0f );
-		for ( int i = 0; i < pMemFormation->Size(); ++i )
+		for ( int nSoldier = 0; nSoldier < pMemFormation->Size(); ++nSoldier )
 		{
-			CSoldier *pSoldier = ( *pMemFormation )[i];
+			CSoldier *pSoldier = ( *pMemFormation )[nSoldier];
 			if ( pSoldier != pMainSoldier && pSoldier->GetFormation()->GetState()->GetName() != EUSN_WAIT_TO_FORM )
 			{
 				if ( cmd.nCmdType == ACTION_COMMAND_MOVE_TO )
@@ -4173,7 +4173,8 @@ CFormationFirstAidState::CFormationFirstAidState( class CFormation *_pFormation,
 	for ( int i = 0; i < pFormation->Size(); ++i )
 	{
 		CSoldier *pSold = ( *pFormation )[i];
-		const int nLevel = theStatistics.GetAbilityLevel( pSold->GetPlayer(), pSold->GetReinforcementType() );
+		// Donated medics retain their own unlocked abilities.
+		const int nLevel = pSold->GetAbilityLevel() - 1;
 		const NDb::SUnitBaseRPGStats *pStats = pSold->GetStats();
 		const int nAbilities = (std::min<int>)( nLevel + 1, pStats->GetActions()->specialAbilities.size() );
 		bool bCanHeal = false;

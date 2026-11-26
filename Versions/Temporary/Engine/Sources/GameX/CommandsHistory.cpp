@@ -2,6 +2,9 @@
 
 #include "AILogic/AILogicCommand.h"
 #include "CommandsHistory.h"
+#include "CoopScriptChecksum.h"
+#include "DBConsts.h"
+#include "GetConsts.h"
 #include "Transceiver.h"
 // IAILogic, for the checksum dump written when a playback diverges. Transceiver.h
 // only forward declares it.
@@ -16,11 +19,14 @@
 #include "InterfaceMisc.h"
 #include "Main/MainLoopCommands.h"
 #include "MultiplayerCommandManager.h"
+#include "port/unicode.h"
 #include "SaveLoadHelper.h"
 #include "System/BuildStamp.h"
 #include "System/GlobalVars.h"
 
 #include "GameX_export.h"
+
+#include <algorithm>
 
 #include <fmt/format.h>
 
@@ -47,6 +53,27 @@ static void ReportReplayLine( const std::string &szLine )
 
 // CCommandsHistory
 
+SReplayVersion SReplayVersion::Current()
+{
+	const NDb::SGameConsts *pConsts = NGameX::GetGameConsts();
+	if ( !pConsts )
+	{
+		return {};
+	}
+	return { WideToUTF8( NGlobal::GetVar( "code_version_number", "0.0.0.0" ).GetString() ),
+	         pConsts->GetMPDataVersionChecksum() };
+}
+
+void CCommandsHistory::WarnIfReplayOutdated() const
+{
+	if ( !replayInfo.version.Matches( SReplayVersion::Current() ) )
+	{
+		const char *pszMessage = "outdated replay";
+		ReportReplayLine( pszMessage );
+		InterfaceState()->WriteToMissionConsole( NStr::ToUnicode( pszMessage ) );
+	}
+}
+
 CCommandsHistory::CCommandsHistory()
 	: bFinishedHistory( false )
 	, bGameFinished( true )
@@ -68,12 +95,45 @@ void CCommandsHistory::StartNewGame( const NDb::SMapInfo *_pMap )
 		replayInfo.pMap = _pMap;
 		replayInfo.nLastCommandSegment = 0;
 		replayInfo.nLastGameSegment = 0;
+		replayInfo.nScriptResult = 0;
+		// Use the same tracker for the replay mode and its initial campaign state.
+		IScenarioTracker *pTracker = Singleton<IScenarioTracker>();
+		replayInfo.nMultiplayerMode = pTracker && pTracker->IsCooperative() ? 1 : 0;
+		// Preserve map rules even if the resource changes before saving or playback.
+		replayInfo.bSpawnStartingUnits = !pTracker || pTracker->GetSpawnStartingUnits();
+		replayInfo.bAddReinfsWithTimer = !pTracker || pTracker->GetAddReinfsWithTimer();
+		replayInfo.nBaseReinforcementBonuses = pTracker && pTracker->GetBaseReinforcementBonuses() ? 1 : 0;
+		replayInfo.bValidatePlayerReinforcements = pTracker && pTracker->GetValidatePlayerReinforcements();
+		replayInfo.bDisableReinforcementOverride = pTracker && pTracker->GetDisableReinforcementOverride();
+		replayInfo.nOnBaseCaptureReinfPointsGain = pTracker ? pTracker->GetOnBaseCaptureReinfPointsGain() : 1;
+		replayInfo.nOnBaseLostReinfPointsLoss = pTracker ? pTracker->GetOnBaseLostReinfPointsLoss() : -1;
+		// Resolve names once: replay presentation must survive later map/text edits.
+		replayInfo.bCoopPlayersRecorded = replayInfo.nMultiplayerMode == 1;
+		replayInfo.coopPlayers.clear();
+		if ( replayInfo.bCoopPlayersRecorded )
+		{
+			replayInfo.coopPlayers = NGameX::CollectCoopMapPlayers( _pMap );
+		}
+		// Capture the sources at startup, not when a replay is saved after a possible disk edit.
+		replayInfo.uScriptCheckSum =
+				replayInfo.nMultiplayerMode == 1 ? NGameX::CalculateCoopScriptChecksum( _pMap, NGameX::GetAIConsts() ) : 0;
 		// Captured at mission start rather than when the replay is written,
 		// because these can be changed from the console mid-game and what
 		// matters is what produced the samples.
 		recordedCheckSums = SReplayCheckSums();
 		recordedCheckSums.nLightMode = NGlobal::GetVar( "light_checksum_count", 0 );
 		recordedCheckSums.nPeriod = NGlobal::GetVar( "checksumperiod", 1000 );
+		// After MissionStart and before the map is loaded, which is the point
+		// LoadHistory restores it at. The tracker leaves the stream empty for
+		// anything but a campaign mission.
+		trackerStartState.SetSizeDiscard( 0 );
+		if ( pTracker )
+		{
+			if ( !pTracker->SaveReplayStartState( &trackerStartState ) )
+			{
+				trackerStartState.SetSizeDiscard( 0 );
+			}
+		}
 	}
 }
 
@@ -123,6 +183,15 @@ const bool CCommandsHistory::SerializeHistory( const std::string &szFileName, co
 	{
 		pSaverMain->Add( 5, &pStartSeed );
 	}
+	// The scenario tracker a campaign mission started from. A replay written
+	// before this chunk, or of anything but a campaign mission, leaves the
+	// stream empty, and LoadHistory then starts the mission the way it did
+	// before.
+	if ( bRead )
+	{
+		trackerStartState.SetSizeDiscard( 0 );
+	}
+	pSaverMain->Add( 6, &trackerStartState );
 
 	if ( !bRead )
 	{
@@ -226,6 +295,38 @@ bool CCommandsHistory::LoadHistory( const std::string &szFileName )
 		}
 	}
 
+	// Said up front as well as where playback stops, so a verification run knows
+	// from its first lines how far it can get. Commands of a type this build does
+	// not register load as null pointers; ExecuteSegmentCommands stops before the
+	// first segment holding one.
+	{
+		int nUnloaded = 0;
+		int nFirstSegment = -1;
+		for ( const auto &segment : loadedHistory )
+		{
+			for ( const CPtr<IAILogicCommandB2> &pCmd : segment.second )
+			{
+				if ( !IsValid( pCmd ) )
+				{
+					++nUnloaded;
+					if ( nFirstSegment == -1 || segment.first < nFirstSegment )
+					{
+						nFirstSegment = segment.first;
+					}
+				}
+			}
+		}
+		if ( nUnloaded > 0 )
+		{
+			ReportReplayLine( fmt::format(
+					"replay: {} recorded command(s) are of a type this build does not know, the first at segment {} (t={} "
+					"ms). Playback stops there",
+					nUnloaded,
+					nFirstSegment,
+					nFirstSegment * NGlobal::GetVar( "AI_SEGMENT_DURATION", 200 ) ) );
+		}
+	}
+
 	// Before the mission is brought up, which is where the first draws happen.
 	// For a game that is not single player InitAfterMapLoad replaces this with a
 	// zero seed anyway, which is equally deterministic, so doing it here is
@@ -233,6 +334,33 @@ bool CCommandsHistory::LoadHistory( const std::string &szFileName )
 	if ( bSeedFromReplay )
 	{
 		NRandom::SetRandomSeed( pStartSeed );
+	}
+
+	// The map, before anything is told to start on it. replayInfo.pMap is a
+	// CDBPtr, so it resolves lazily and comes back null when the record it names
+	// is not in the database this build has loaded: a replay recorded on another
+	// edition, or with a mod attached that is not attached now, or against data
+	// that has since been repacked. Both branches below hand it straight to a
+	// scenario tracker that dereferences it without looking, which was a
+	// segmentation fault rather than a message.
+	//
+	// Returning false is the path that already exists for a replay that cannot be
+	// loaded: CreateCommandsHistory clears History.Playing and hands back an empty
+	// history, and CICMission::PostCreate sees a replay with no map and says so
+	// before returning to the menu. Two other uses of pMap in this file already
+	// guard against null, so the possibility was known; these two were missed.
+	if ( !replayInfo.pMap )
+	{
+		ReportReplayLine(
+				fmt::format( "replay: the map it was recorded on is not in this database, so it cannot be played. "
+		                 "A different edition, a mod that is not attached, or repacked data would all do this" ) );
+		return false;
+	}
+	if ( replayInfo.nMultiplayerMode == 1 &&
+	     replayInfo.uScriptCheckSum != NGameX::CalculateCoopScriptChecksum( replayInfo.pMap, NGameX::GetAIConsts() ) )
+	{
+		ReportReplayLine( "replay: COOP mission or common Lua scripts differ from the recording" );
+		return false;
 	}
 
 	// A single-player replay has to start the way StartNewMap starts one, not
@@ -251,10 +379,23 @@ bool CCommandsHistory::LoadHistory( const std::string &szFileName )
 		// difficulty through unit statistics and the AI, which is what nearly
 		// every random draw in a run is spent on.
 		//
-		// The campaign and the chapter stay unset: a replay does not carry them,
-		// and whether anything in the simulation asks for them is a question the
-		// verification itself will now answer.
-		pSingleTracker->CustomMissionStart( replayInfo.pMap, replayInfo.nDifficulty, replayInfo.bIsTutorial );
+		// A campaign mission carries the tracker as it started instead, because
+		// the campaign path's start state is not a function of these: the
+		// chapter's reinforcements, the leaders and the experience earned so far
+		// all reach the simulation. Restoring the snapshot is restoring the
+		// tracker MissionStart left, MapStart included. What MissionStart does
+		// outside the tracker is the two removals below and the clear after them.
+		const bool bTrackerRestored = replayInfo.nStartKind == 1 && trackerStartState.GetSize() > 0 &&
+		                              pSingleTracker->LoadReplayStartState( &trackerStartState );
+		if ( bTrackerRestored )
+		{
+			NGlobal::RemoveVar( "Multiplayer.Host" );
+			NGlobal::RemoveVar( "Multiplayer.Client" );
+		}
+		else
+		{
+			pSingleTracker->CustomMissionStart( replayInfo.pMap, replayInfo.nDifficulty, replayInfo.bIsTutorial );
+		}
 		// Unconditionally, not only for a campaign. CustomMissionStart leaves
 		// the temp. globals alone, so without this a playback inherits whatever
 		// the process did beforehand and stops being a function of the replay.
@@ -266,12 +407,15 @@ bool CCommandsHistory::LoadHistory( const std::string &szFileName )
 		// campaign path does, so it is the behaviour being reproduced.
 		pSingleTracker->ClearMissionScriptVars();
 
-		// Said out loud during a verification run, because it is the one known
-		// difference left between a campaign recording and its playback, and so
-		// the first thing to suspect if such a replay diverges.
+		// Said out loud during a verification run. A campaign replay without the
+		// snapshot was recorded before it existed, and its campaign state is
+		// missing, which is the first thing to suspect if it diverges.
 		if ( replayInfo.nStartKind == 1 && NGlobal::GetVar( "Replay.ExitWhenFinished", 0 ) != 0 )
 		{
-			ReportReplayLine( "replay: recorded in a campaign mission, whose campaign and chapter are not restored" );
+			ReportReplayLine( bTrackerRestored
+			                      ? "replay: recorded in a campaign mission, started from the campaign state it recorded"
+			                      : "replay: recorded in a campaign mission before campaign state was recorded, so it "
+			                        "is not restored. Re-record it to verify it" );
 		}
 
 		NGlobal::SetVar( "History.Playing", 1 );
@@ -280,10 +424,29 @@ bool CCommandsHistory::LoadHistory( const std::string &szFileName )
 
 	InterfaceState()->MakeScenarioTracker( IInterfaceState::ESTT_MULTI );
 	IScenarioTracker *pScenarioTracker = Singleton<IScenarioTracker>();
-	pScenarioTracker->SetGameType( IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL );
+	if ( replayInfo.nMultiplayerMode < 0 || replayInfo.nMultiplayerMode > 1 )
+	{
+		ReportReplayLine( "replay: unsupported multiplayer game mode" );
+		return false;
+	}
+	pScenarioTracker->SetGameType( replayInfo.nMultiplayerMode == 1 ? IAIScenarioTracker::EGT_MULTI_COOP
+	                                                                : IAIScenarioTracker::EGT_MULTI_FLAG_CONTROL );
 	pScenarioTracker->MissionStart( replayInfo.pMap, replayInfo.nTechLevel );
+	pScenarioTracker->SetMultiplayerDifficulty( replayInfo.nDifficulty );
+	pScenarioTracker->SetSpawnStartingUnits( replayInfo.bSpawnStartingUnits );
+	pScenarioTracker->SetAddReinfsWithTimer( replayInfo.bAddReinfsWithTimer );
+	const bool bHasReinforcementRules = replayInfo.nBaseReinforcementBonuses >= 0;
+	pScenarioTracker->SetValidatePlayerReinforcements( replayInfo.bValidatePlayerReinforcements );
+	pScenarioTracker->SetBaseReinforcementBonuses( bHasReinforcementRules
+	                                                   ? replayInfo.nBaseReinforcementBonuses != 0
+	                                                   : NGlobal::GetVar( "multiplayer_flag_calls_bonus", 0 ) == 1 );
+	pScenarioTracker->SetDisableReinforcementOverride( replayInfo.bDisableReinforcementOverride );
+	pScenarioTracker->SetOnBaseCaptureReinfPointsGain( replayInfo.nOnBaseCaptureReinfPointsGain );
+	pScenarioTracker->SetOnBaseLostReinfPointsLoss( replayInfo.nOnBaseLostReinfPointsLoss );
 
 	IScenarioTracker::SMultiplayerInfo scenarioInfo;
+	scenarioInfo.wszGameType =
+			replayInfo.nMultiplayerMode == 1 ? L"<val MP_GAME_TYPE_COOP>" : L"<val MP_GAME_TYPE_CLASSIC>";
 	for ( int i = 0; i < replayInfo.slots.size(); ++i )
 	{
 		const SMPSlot &slot = replayInfo.slots[i];
@@ -325,7 +488,6 @@ bool CCommandsHistory::SaveReplay( const std::string &szFileName,
 	;
 	replayInfo.nTechLevel = gameDesc.nTechLevel;
 	replayInfo.bUnitExperience = gameDesc.bUnitExp;
-	replayInfo.nWinningSide = nWinningSide;
 	replayInfo.slots = slots;
 	// Taken from the running game rather than from the caller, because it is a
 	// property of what was recorded. A single-player replay has no lobby slots,
@@ -333,6 +495,10 @@ bool CCommandsHistory::SaveReplay( const std::string &szFileName,
 	// no players at all.
 	IScenarioTracker *pTracker = Singleton<IScenarioTracker>();
 	replayInfo.bSinglePlayer = pTracker->GetGameType() == IAIScenarioTracker::EGT_SINGLE;
+	replayInfo.nMultiplayerMode = pTracker->IsCooperative() ? 1 : 0;
+	replayInfo.nScriptResult = pTracker->IsCooperative() ? pTracker->GetScriptOutcome() + 1 : 0;
+	// A personal surrender leaves COOP unfinished unless the map script already declared its result.
+	replayInfo.nWinningSide = pTracker->IsCooperative() ? pTracker->GetScriptOutcome() : nWinningSide;
 	// A campaign mission is entered through MissionStart, which leaves the
 	// campaign, the chapter and the difficulty as the campaign set them, where a
 	// custom mission goes through CustomMissionStart and sets them itself. The
@@ -349,6 +515,7 @@ bool CCommandsHistory::SaveReplay( const std::string &szFileName,
 	replayInfo.szImageId = NBuildStamp::GetSimulationImageId();
 	replayInfo.szConfiguration = NBuildStamp::GetBuildConfiguration();
 	replayInfo.uMapCheckSum = replayInfo.pMap != 0 ? replayInfo.pMap->CalcCheckSum() : 0;
+	replayInfo.version = SReplayVersion::Current();
 
 	if ( !SerializeHistory( szFileName, false ) )
 	{
@@ -592,9 +759,13 @@ void CCommandsHistory::ExecuteSegmentCommands( const int nSegment, ITransceiver 
 {
 	if ( !bLoadedHistory )
 	{
-		if ( nSegment > replayInfo.nLastGameSegment )
+		// COOP records an exclusive final boundary so its last script/result tick
+		// is simulated and checksummed before replay verification reports success.
+		const IScenarioTracker *pTracker = Singleton<IScenarioTracker>();
+		const int nBoundary = nSegment + ( pTracker && pTracker->IsCooperative() ? 1 : 0 );
+		if ( nBoundary > replayInfo.nLastGameSegment )
 		{
-			replayInfo.nLastGameSegment = nSegment;
+			replayInfo.nLastGameSegment = nBoundary;
 		}
 	}
 	else
@@ -608,6 +779,22 @@ void CCommandsHistory::ExecuteSegmentCommands( const int nSegment, ITransceiver 
 				// on stdout as it is fed in, which is what narrows a divergence
 				// to the commands that ran inside the window it appeared in.
 				// The same type name and description the dump file uses.
+				// A command whose class this build does not register loads as a null
+				// pointer: the reader skips an object it cannot create. Stop before
+				// the whole segment rather than run part of it, since the simulation
+				// stops following the recording here either way.
+				const std::list<CPtr<IAILogicCommandB2>> &segmentCommands = loadedHistory[nSegment];
+				const int nUnloaded =
+						static_cast<int>( std::count_if( segmentCommands.begin(),
+				                                     segmentCommands.end(),
+				                                     []( const CPtr<IAILogicCommandB2> &pCmd ) { return !IsValid( pCmd ); } ) );
+				if ( nUnloaded > 0 )
+				{
+					StopAtUnloadedCommands( nSegment, nUnloaded );
+					bCanAddCommand = true;
+					return;
+				}
+
 				const bool bTrace = NGlobal::GetVar( "replay_trace", 0 ) != 0;
 				for ( std::list<CPtr<IAILogicCommandB2>>::iterator iter = loadedHistory[nSegment].begin();
 				      iter != loadedHistory[nSegment].end();
@@ -633,6 +820,22 @@ void CCommandsHistory::ExecuteSegmentCommands( const int nSegment, ITransceiver 
 		{
 			if ( nSegment >= replayInfo.nLastGameSegment )
 			{
+				if ( replayInfo.nMultiplayerMode == 1 )
+				{
+					// The final Lua result may fall between periodic checksum samples.
+					// Compare unfinished recordings too, so an extra replay result fails.
+					const IScenarioTracker *pTracker = Singleton<IScenarioTracker>();
+					const int nActualOutcome = pTracker ? pTracker->GetScriptOutcome() : -1;
+					const int nExpectedOutcome = replayInfo.nScriptResult - 1;
+					if ( !pTracker || nActualOutcome != nExpectedOutcome )
+					{
+						bCheckSumMismatch = true;
+						ReportReplayLine( fmt::format( "replay verify: COOP outcome differs at segment {}: recorded {}, got {}",
+						                               nSegment,
+						                               nExpectedOutcome,
+						                               nActualOutcome ) );
+					}
+				}
 				//				WriteToPipe( PIPE_CHAT, "Replay finished: Last game segment executed", 0xFF00FF00, true );
 				// Reaching the end is necessary but not sufficient: a run that
 				// played out while diverging, or one that compared nothing at
@@ -669,6 +872,38 @@ void CCommandsHistory::ExecuteSegmentCommands( const int nSegment, ITransceiver 
 				bGameFinished = true;
 			}
 		}
+	}
+}
+
+void CCommandsHistory::StopAtUnloadedCommands( const int nSegment, const int nUnloaded )
+{
+	const std::string szRecordedCfg = !replayInfo.szConfiguration.empty() ? replayInfo.szConfiguration : "unrecorded";
+	const std::string szRecordedId = !replayInfo.szImageId.empty() ? replayInfo.szImageId : "unrecorded";
+	const std::string szLine = fmt::format(
+			"replay stopped at segment {} (t={} ms): {} recorded command(s) there are of a type this build does not "
+			"know. It was recorded by {} build {}, and only a build with that command type can play it further",
+			nSegment,
+			nSegment * NGlobal::GetVar( "AI_SEGMENT_DURATION", 200 ),
+			nUnloaded,
+			szRecordedCfg,
+			szRecordedId );
+	ReportReplayLine( szLine );
+
+	// Nothing after this segment is fed in, and the end-of-replay report does not
+	// run: the playback did not play out.
+	bFinishedHistory = true;
+	bGameFinished = true;
+
+	if ( NGlobal::GetVar( "Replay.ExitWhenFinished", 0 ) != 0 )
+	{
+		// Replay.Result is left at its failure value.
+		NMainLoop::Command( CreateICExitGame() );
+	}
+	else
+	{
+		Singleton<IGameTimer>()->Pause( true, PAUSE_TYPE_USER_PAUSE );
+		NMainLoop::Command( ML_COMMAND_MESSAGE_BOX,
+		                    CICMessageBox::MakeConfigString( "MessageBoxWindowOk", NStr::ToUnicode( szLine ) ).c_str() );
 	}
 }
 

@@ -163,6 +163,8 @@ void CObjectInfo::MergePositions()
 	}
 	positions = mergedPositions;
 	weights = mergedWeights;
+	// The assignment may reuse the buffer at the same size; see GetRigidBone.
+	ForgetRigidBone();
 }
 
 void CObjectInfo::AssignGeometry( const SData &data, std::vector<STriangle> *pGeom )
@@ -171,6 +173,8 @@ void CObjectInfo::AssignGeometry( const SData &data, std::vector<STriangle> *pGe
 	positions.resize( data.verts.size() );
 	verts.resize( data.verts.size() );
 	weights.resize( data.weights.size() );
+	// Rewritten in place below, possibly in the same buffer; see GetRigidBone.
+	ForgetRigidBone();
 	for ( int k = 0; k < data.weights.size(); ++k )
 	{
 		SRealVertexWeight &res = weights[k];
@@ -185,13 +189,13 @@ void CObjectInfo::AssignGeometry( const SData &data, std::vector<STriangle> *pGe
 		// sort them, we are not in a hurry :)
 		for ( int i = 1; i < 4; ++i )
 		{
-			for ( int k = i - 1; k >= 0; --k )
+			for ( int j = i - 1; j >= 0; --j )
 			{
-				if ( res.fWeights[k] < res.fWeights[k + 1] )
+				if ( res.fWeights[j] < res.fWeights[j + 1] )
 				{
-					std::swap( res.fWeights[k], res.fWeights[k + 1] );
-					std::swap( res.nWeights[k], res.nWeights[k + 1] );
-					std::swap( res.cBoneIndices[k], res.cBoneIndices[k + 1] );
+					std::swap( res.fWeights[j], res.fWeights[j + 1] );
+					std::swap( res.nWeights[j], res.nWeights[j + 1] );
+					std::swap( res.cBoneIndices[j], res.cBoneIndices[j + 1] );
 				}
 				else
 				{
@@ -505,7 +509,7 @@ void SplitWrapping( CObjectInfo::SData *pData, TGetTex f )
 	for ( int k = 0; k < pData->verts.size(); ++k )
 	{
 		CVec2 &tex = f.GetTex( pData, k );
-		if ( fabs( tex.x ) > N_MAX_TEX_WRAP || fabs( tex.y ) > N_MAX_TEX_WRAP )
+		if ( std::fabs( tex.x ) > N_MAX_TEX_WRAP || std::fabs( tex.y ) > N_MAX_TEX_WRAP )
 		{
 			bHasLargeUV = true;
 			break;
@@ -527,8 +531,8 @@ void SplitWrapping( CObjectInfo::SData *pData, TGetTex f )
 		fXMax = (std::max)( fXMax, fX );
 		fYMax = (std::max)( fYMax, fY );
 	}
-	fXMin = floor( fXMin );
-	fYMin = floor( fYMin );
+	fXMin = std::floor( fXMin );
+	fYMin = std::floor( fYMin );
 	bool bNeedSplit = ( ( fXMax - fXMin ) > N_MAX_TEX_WRAP * 2 ) | ( ( fYMax - fYMin ) > N_MAX_TEX_WRAP );
 	if ( !bNeedSplit )
 	{

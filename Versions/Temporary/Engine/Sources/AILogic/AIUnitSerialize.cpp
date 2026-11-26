@@ -53,7 +53,7 @@ int CAIUnit::operator&( IBinSaver &saver )
 	saver.Add( 55, &eReinforcementType );
 	saver.Add( 56, &bRestInside );
 	SerializeOwner( 57, &pObjInside, &saver );
-	saver.Add( 58, &pStatsModifiers );
+	saver.Add( 58, &statsModifiers );
 	saver.Add( 59, &fCamoflage );
 	saver.Add( 60, &pShootInMovementExecutor );
 	saver.Add( 61, &dwForbiddenGuns );
@@ -77,6 +77,8 @@ int CAIUnit::operator&( IBinSaver &saver )
 	saver.Add( 74, &bIsInTankPit );
 	saver.Add( 75, &timeLastAttacked );
 	saver.Add( 76, &bAmphibianWaterModifierApplied );
+	// Donation levels participate in both savegames and the deterministic state checksum.
+	saver.Add( 77, &transferredExperience );
 
 	return 0;
 }

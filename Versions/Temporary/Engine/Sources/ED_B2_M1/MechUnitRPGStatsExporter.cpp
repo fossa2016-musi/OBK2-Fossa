@@ -95,7 +95,7 @@
 */
 #include "stdafx.h"
 
-#include "AnimationMnemonics.h"
+#include "ED_Common/AnimationMnemonics.h"
 #include "ED_Common/GltfExporter.h"
 #include "ED_Common/TempAttributesTool.h"
 #include "ExporterMethods.h"
@@ -104,6 +104,7 @@
 #include "MapEditorLib/ManipulatorManager.h"
 #include "MapEditorLib/MessageBoxes.h"
 #include "MechUnitRPGStatsExporter.h"
+#include "Stats_B2_M1/AnimationType.h"
 #include "System/FastMath.h"
 
 #include <cstdint>
@@ -359,6 +360,12 @@ struct SConstraintInfo
 	CVec3 rotLimitMin;
 	bool bRotConstrMaxEnable[3];
 	CVec3 rotLimitMax;
+
+	// Optional turret properties override the legacy transform limits as complete pairs.
+	bool bHasTurretConstraint;
+	float turretConstraint[2];
+	bool bHasTurretConstraintVertical;
+	float turretConstraintVertical[2];
 };
 
 static void SetGunnersPoints( IManipulator *pManipulator, const std::vector<SSkeletonLocatorInfo> &rLocatorsInfo )
@@ -596,6 +603,15 @@ static void GetConstraintInfoFromFile( std::vector<SConstraintInfo> *pConstraint
 		bone.GetAttribute( "maxrotylimitenable", &inf.bRotConstrMaxEnable[1] );
 		bone.GetAttribute( "maxrotzlimit", &inf.rotLimitMax.z );
 		bone.GetAttribute( "maxrotzlimitenable", &inf.bRotConstrMaxEnable[2] );
+		if ( PatMat( inf.szName.c_str(), "Turret*" ) )
+		{
+			// Both ranges live on the turret, use radians, and need no enable flags.
+			inf.bHasTurretConstraint = bone.GetAttribute( "constraint.min", &inf.turretConstraint[0] ) &&
+			                           bone.GetAttribute( "constraint.max", &inf.turretConstraint[1] );
+			inf.bHasTurretConstraintVertical =
+					bone.GetAttribute( "constraintvertical.min", &inf.turretConstraintVertical[0] ) &&
+					bone.GetAttribute( "constraintvertical.max", &inf.turretConstraintVertical[1] );
+		}
 		pConstraints->push_back( inf );
 	}
 }
@@ -975,13 +991,13 @@ static void UpdateGuns( IManipulator *pManipulator, int nPlatformIdx, const std:
 		std::string szRecoilDBA = fmt::format( "platforms.[{}].guns.[{}].Recoil", nPlatformIdx, i );
 		std::string szRotatePointDBA = fmt::format( "platforms.[{}].guns.[{}].RotatePoint", nPlatformIdx, i );
 
-		CVariant v;
-		if ( !pManipulator->GetValue( szLocNameDBA, &v ) )
+		CVariant varValue;
+		if ( !pManipulator->GetValue( szLocNameDBA, &varValue ) )
 		{
 			continue;
 		}
 
-		std::string szLocatorName = v.GetStr();
+		std::string szLocatorName = varValue.GetStr();
 
 		int nIdx = 0;
 		for ( std::vector<SGunInfo>::const_iterator j = rGuns.begin(); j != rGuns.end(); ++j, ++nIdx )
@@ -996,31 +1012,31 @@ static void UpdateGuns( IManipulator *pManipulator, int nPlatformIdx, const std:
 			if ( j->szShootPoint == szLocatorName )
 			{
 				bool bRes;
-				CVariant v;
+				CVariant varWrite;
 				std::string szWarnMsg;
 
-				v = pG->nDirection;
-				bRes = pManipulator->SetValue( szDirectionDBA, v );
+				varWrite = pG->nDirection;
+				bRes = pManipulator->SetValue( szDirectionDBA, varWrite );
 				szWarnMsg = "WARNING: can't write: " + szDirectionDBA;
 				NI_ASSERT( bRes, szWarnMsg.c_str() );
 
-				v = pG->szRecoilPoint;
-				bRes = pManipulator->SetValue( szRecoilPointDBA, v );
+				varWrite = pG->szRecoilPoint;
+				bRes = pManipulator->SetValue( szRecoilPointDBA, varWrite );
 				szWarnMsg = "WARNING: can't write: " + szRecoilPointDBA;
 				NI_ASSERT( bRes, szWarnMsg.c_str() );
 
-				v = pG->fRecoilLength;
-				bRes = pManipulator->SetValue( szRecoilLengthDBA, v );
+				varWrite = pG->fRecoilLength;
+				bRes = pManipulator->SetValue( szRecoilLengthDBA, varWrite );
 				szWarnMsg = "WARNING: can't write: " + szRecoilLengthDBA;
 				NI_ASSERT( bRes, szWarnMsg.c_str() );
 
-				v = pG->bRecoil;
-				bRes = pManipulator->SetValue( szRecoilDBA, v );
+				varWrite = pG->bRecoil;
+				bRes = pManipulator->SetValue( szRecoilDBA, varWrite );
 				szWarnMsg = "WARNING: can't write: " + szRecoilDBA;
 				NI_ASSERT( bRes, szWarnMsg.c_str() );
 
-				v = pG->szRotatePoint;
-				bRes = pManipulator->SetValue( szRotatePointDBA, v );
+				varWrite = pG->szRotatePoint;
+				bRes = pManipulator->SetValue( szRotatePointDBA, varWrite );
 				szWarnMsg = "WARNING: can't write: " + szRotatePointDBA;
 				NI_ASSERT( bRes, szWarnMsg.c_str() );
 
@@ -1054,36 +1070,36 @@ static void UpdateGuns( IManipulator *pManipulator, int nPlatformIdx, const std:
 		std::string szRotatePointDBA = fmt::format( "platforms.[{}].guns.[{}].RotatePoint", nPlatformIdx, nNewElemIdx );
 
 		bool bRes;
-		CVariant v;
+		CVariant varValue;
 		std::string szWarnMsg;
 
-		v = pG->szShootPoint;
-		bRes = pManipulator->SetValue( szLocNameDBA, v );
+		varValue = pG->szShootPoint;
+		bRes = pManipulator->SetValue( szLocNameDBA, varValue );
 		szWarnMsg = "WARNING: can't write: " + szLocNameDBA;
 		NI_ASSERT( bRes, szWarnMsg.c_str() );
 
-		v = pG->nDirection;
-		bRes = pManipulator->SetValue( szDirectionDBA, v );
+		varValue = pG->nDirection;
+		bRes = pManipulator->SetValue( szDirectionDBA, varValue );
 		szWarnMsg = "WARNING: can't write: " + szDirectionDBA;
 		NI_ASSERT( bRes, szWarnMsg.c_str() );
 
-		v = pG->szRecoilPoint;
-		bRes = pManipulator->SetValue( szRecoilPointDBA, v );
+		varValue = pG->szRecoilPoint;
+		bRes = pManipulator->SetValue( szRecoilPointDBA, varValue );
 		szWarnMsg = "WARNING: can't write: " + szRecoilPointDBA;
 		NI_ASSERT( bRes, szWarnMsg.c_str() );
 
-		v = pG->fRecoilLength;
-		bRes = pManipulator->SetValue( szRecoilLengthDBA, v );
+		varValue = pG->fRecoilLength;
+		bRes = pManipulator->SetValue( szRecoilLengthDBA, varValue );
 		szWarnMsg = "WARNING: can't write: " + szRecoilLengthDBA;
 		NI_ASSERT( bRes, szWarnMsg.c_str() );
 
-		v = pG->bRecoil;
-		bRes = pManipulator->SetValue( szRecoilDBA, v );
+		varValue = pG->bRecoil;
+		bRes = pManipulator->SetValue( szRecoilDBA, varValue );
 		szWarnMsg = "WARNING: can't write: " + szRecoilDBA;
 		NI_ASSERT( bRes, szWarnMsg.c_str() );
 
-		v = pG->szRotatePoint;
-		bRes = pManipulator->SetValue( szRotatePointDBA, v );
+		varValue = pG->szRotatePoint;
+		bRes = pManipulator->SetValue( szRotatePointDBA, varValue );
 		szWarnMsg = "WARNING: can't write: " + szRotatePointDBA;
 		NI_ASSERT( bRes, szWarnMsg.c_str() );
 
@@ -1140,13 +1156,13 @@ static void UpdatePlatforms( IManipulator *pManipulator, const std::vector<SPlat
 		std::string szConstraintDBA = fmt::format( "platforms.[{}].constraint", i );
 		std::string szConstraintVerticalDBA = fmt::format( "platforms.[{}].constraintVertical", i );
 
-		CVariant v;
-		if ( !pManipulator->GetValue( szLocNameDBA, &v ) )
+		CVariant varValue;
+		if ( !pManipulator->GetValue( szLocNameDBA, &varValue ) )
 		{
 			continue;
 		}
 
-		std::string szLocatorName = v.GetStr();
+		std::string szLocatorName = varValue.GetStr();
 
 		int nIdx = 0;
 		for ( std::vector<SPlatformInfo>::const_iterator j = rPlatforms.begin(); j != rPlatforms.end(); ++j, ++nIdx )
@@ -1184,9 +1200,9 @@ static void UpdatePlatforms( IManipulator *pManipulator, const std::vector<SPlat
 			continue;
 		}
 
-		CVariant v = pP->szRotatePoint;
+		CVariant varValue = pP->szRotatePoint;
 		std::string szDBA = fmt::format( "platforms.[{}].RotatePoint", nNewElemIdx );
-		bool bRes = pManipulator->SetValue( szDBA, v );
+		bool bRes = pManipulator->SetValue( szDBA, varValue );
 		std::string szWarnMsg = "WARNING: can't write: " + szDBA;
 		NI_ASSERT( bRes, szWarnMsg.c_str() );
 
@@ -1297,6 +1313,30 @@ static void SetupPlatformsAndGuns( IManipulator *pManipulator, const std::vector
 		}
 	}
 
+	// Apply the turret aliases after legacy limits, including those on GunCarriage.
+	// An absent or incomplete pair leaves that axis's legacy result unchanged.
+	for ( SPlatformInfo &platform : platformsInfo )
+	{
+		for ( const SConstraintInfo &constraint : constraints )
+		{
+			if ( constraint.szName != platform.szRotatePoint )
+			{
+				continue;
+			}
+			if ( constraint.bHasTurretConstraint )
+			{
+				platform.constraint[0] = constraint.turretConstraint[0];
+				platform.constraint[1] = constraint.turretConstraint[1];
+			}
+			if ( constraint.bHasTurretConstraintVertical )
+			{
+				platform.constraintVertical[0] = constraint.turretConstraintVertical[0];
+				platform.constraintVertical[1] = constraint.turretConstraintVertical[1];
+			}
+			break;
+		}
+	}
+
 	// ограничения на откат
 	for ( std::vector<SPlatformInfo>::iterator i = platformsInfo.begin(); i != platformsInfo.end(); ++i )
 	{
@@ -1344,7 +1384,7 @@ static void SetupPlatformsAndGuns( IManipulator *pManipulator, const std::vector
 					Normalize( &vec );
 					float fDir = NMath::ACos( vec.y );
 					const float F_EPS_ANGLE = 0.01f;
-					if ( fabs( fDir ) < F_EPS_ANGLE )
+					if ( std::fabs( fDir ) < F_EPS_ANGLE )
 					{
 						pG->nDirection = 0xFFFF;
 					}
@@ -1411,10 +1451,10 @@ static void CalculteGunsAndPlatformPositions( IManipulator *pManipulator,
 		}
 
 		// set guns positions
-		CVariant v;
-		if ( pManipulator->GetValue( szPlatformName + "guns", &v ) )
+		CVariant varValue;
+		if ( pManipulator->GetValue( szPlatformName + "guns", &varValue ) )
 		{
-			const int nGuns = v;
+			const int nGuns = varValue;
 			for ( int j = 0; j < nGuns; ++j )
 			{
 				const std::string szGunName = szPlatformName + fmt::format( "guns.[{}].", j );

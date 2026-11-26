@@ -2,6 +2,7 @@
 
 #include "DrawToolsDC.h"
 #include "MapEditorLib/CommandHandlerDefines.h"
+#include "MapEditorLib/DefaultsOptions.h"
 #include "MapEditorLib/Interface_MainFrame.h"
 #include "MapEditorLib/MessageBoxes.h"
 #include "MapEditorLib/ResourceDefines.h"
@@ -51,8 +52,6 @@ bool CReinfPointsState::CreateReinfPoint()
 
 	if ( pObjectController->AddInsertOperation( szName, NODE_ADD_INDEX, pMapInfoMan ) )
 	{
-		pObjectController->Redo( false, true, pMapInfoEditor );
-		Singleton<IControllerContainer>()->Add( pObjectController );
 		// setting new point coords
 		int nPointsCount = 0;
 		if ( !CManipulatorManager::GetValue( &nPointsCount, pMapInfoMan, szName ) )
@@ -60,13 +59,21 @@ bool CReinfPointsState::CreateReinfPoint()
 			return false;
 		}
 
-		const std::string szCurReinfPos = szName + fmt::format( ".[{}].Position", nPointsCount - 1 );
-		const std::string szCurAviaReinfPos = szName + fmt::format( ".[{}].AviationPosition", nPointsCount - 1 );
-		//
-		CManipulatorManager::SetValue( vCamAnchor.x, pMapInfoMan, szCurReinfPos + ".x" );
-		CManipulatorManager::SetValue( vCamAnchor.y, pMapInfoMan, szCurReinfPos + ".y" );
-		CManipulatorManager::SetValue( vCamAnchor.x, pMapInfoMan, szCurAviaReinfPos + ".x" );
-		CManipulatorManager::SetValue( vCamAnchor.y, pMapInfoMan, szCurAviaReinfPos + ".y" );
+		const std::string szPoint = szName + fmt::format( ".[{}]", nPointsCount - 1 );
+		// Record initialization with the insertion so redo restores the same template
+		// and position even if the editor defaults have changed in the meantime.
+		const CVec2 vPosition( vCamAnchor.x, vCamAnchor.y );
+		pObjectController->AddChangeVec2Operation<CVec2, float>( szPoint + ".Position", vPosition, pMapInfoMan );
+		pObjectController->AddChangeVec2Operation<CVec2, float>( szPoint + ".AviationPosition", vPosition, pMapInfoMan );
+		const auto defaults = NEditorDefaults::LoadOptions();
+		if ( !pObjectController->AddChangeOperation(
+						 szPoint + ".Template", CDBID( defaults.szDeployTemplate ), pMapInfoMan ) )
+		{
+			Singleton<IMainFrameContainer>()->Get()->Log(
+					LT_ERROR, "Could not assign the default deploy template: " + defaults.szDeployTemplate );
+		}
+		pObjectController->Redo( false, true, pMapInfoEditor );
+		Singleton<IControllerContainer>()->Add( pObjectController );
 	}
 
 	return true;
@@ -251,13 +258,13 @@ bool CReinfPointsState::SaveCurrentReinfPoint( const std::vector<SReinfPoint> &r
 	}
 	for ( int i = 0; i < rReinfPoints[nSelectedReinfPoint].typedTemplates.size(); ++i ) // inserting new
 	{
-		CPtr<CObjectBaseController> pObjectController = 0;
-		pObjectController = pMapInfoEditor->CreateController();
+		CPtr<CObjectBaseController> pNewObjectController = 0;
+		pNewObjectController = pMapInfoEditor->CreateController();
 
-		if ( pObjectController->AddInsertOperation( szCurReinfPt + ".TypedTemplates", NODE_ADD_INDEX, pManipulator ) )
+		if ( pNewObjectController->AddInsertOperation( szCurReinfPt + ".TypedTemplates", NODE_ADD_INDEX, pManipulator ) )
 		{
-			pObjectController->Redo( false, true, pMapInfoEditor );
-			Singleton<IControllerContainer>()->Add( pObjectController );
+			pNewObjectController->Redo( false, true, pMapInfoEditor );
+			Singleton<IControllerContainer>()->Add( pNewObjectController );
 		}
 		const std::string szCurTypedTempl = szCurReinfPt + fmt::format( ".TypedTemplates.[{}]", i );
 		CManipulatorManager::SetValue(
@@ -515,18 +522,18 @@ void CReinfPointsState::Draw( IPaintContext *pPaintDC )
 		{
 			if ( bMove && !bIsAvia )
 			{
-				for ( int i = 0; i < 10; ++i )
+				for ( int nKey = 0; nKey < 10; ++nKey )
 				{
-					float fRad = i;
+					float fRad = nKey;
 					sceneDrawTool.DrawCircle(
 							vPos, SELECTION_POINT_RADIUS * ( fRad / 10 ), SELECTION_POINT_PARTS, SELECTION_COLOR, false );
 				}
 			}
 			if ( bRotate )
 			{
-				for ( int i = 0; i < 10; ++i )
+				for ( int nKey = 0; nKey < 10; ++nKey )
 				{
-					float fRad = i;
+					float fRad = nKey;
 					sceneDrawTool.DrawCircle(
 							vDirPoint, SELECTION_POINT_RADIUS * ( fRad / 10 ), SELECTION_POINT_PARTS, SELECTION_COLOR, false );
 				}
@@ -534,9 +541,9 @@ void CReinfPointsState::Draw( IPaintContext *pPaintDC )
 			//
 			if ( bIsAvia && bMove )
 			{
-				for ( int i = 0; i < 10; ++i )
+				for ( int nKey = 0; nKey < 10; ++nKey )
 				{
-					float fRad = i;
+					float fRad = nKey;
 					sceneDrawTool.DrawCircle(
 							vAviaPos, SELECTION_POINT_RADIUS * ( fRad / 10 ), SELECTION_POINT_PARTS, SELECTION_COLOR, false );
 				}

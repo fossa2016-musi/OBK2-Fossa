@@ -181,7 +181,7 @@ void CTerraGen::CragsPushExactPoint( std::vector<STerrainInfo::SVSOPoint> *pArra
 	const float fMaxHeight = GetMaxCragHeight( CVec2( vPos.x, vPos.y ), nExcludeID );
 #endif
 
-	if ( ( ( t2 - t1 ) < DEF_EXACT_EPS ) || ( fabs( vPos.z - fMaxHeight ) < DEF_EXACT_EPS ) )
+	if ( ( ( t2 - t1 ) < DEF_EXACT_EPS ) || ( std::fabs( vPos.z - fMaxHeight ) < DEF_EXACT_EPS ) )
 	{
 		NDb::SVSOPoint p;
 		p.vPos = vPos;
@@ -491,7 +491,7 @@ void CTerraGen::PutAllCragsOnTerrain()
 
 static bool IsGridPoint( const CVec3fEx &vPoint )
 {
-	return ( fabs( sqr( fmodf( vPoint.x, DEF_TILE_SIZE ) ) + sqr( fmodf( vPoint.y, DEF_TILE_SIZE ) ) ) < DEF_EPS2 );
+	return ( std::fabs( sqr( fmodf( vPoint.x, DEF_TILE_SIZE ) ) + sqr( fmodf( vPoint.y, DEF_TILE_SIZE ) ) ) < DEF_EPS2 );
 }
 
 static CVec2i GetGridPoint( const CVec3fEx &vPoint )
@@ -659,13 +659,13 @@ void CTerraGen::RemoveCrag( const int nVSOID )
 {
 	// if such crag is not exists, than skip it removing
 	std::list<STerrainInfo::SCrag>::const_iterator itCrag = terrainInfo.crags.begin();
-	for ( std::list<STerrainInfo::SCrag>::const_iterator itCrag = terrainInfo.crags.begin();
-	      itCrag != terrainInfo.crags.end();
-	      ++itCrag )
+	for ( std::list<STerrainInfo::SCrag>::const_iterator itCurCrag = terrainInfo.crags.begin();
+	      itCurCrag != terrainInfo.crags.end();
+	      ++itCurCrag )
 	{
-		if ( itCrag->nID == nVSOID )
+		if ( itCurCrag->nID == nVSOID )
 		{
-			CragManipulator( &( *itCrag ), true );
+			CragManipulator( &( *itCurCrag ), true );
 			return;
 		}
 	}

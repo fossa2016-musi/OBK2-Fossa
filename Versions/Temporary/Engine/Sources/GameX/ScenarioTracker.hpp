@@ -4,6 +4,7 @@
 #include "Misc/2Darray.h"
 #include "Misc/HashFuncs.h"
 #include "ScenarioTracker.h"
+#include "System/GlobalVars.h"
 
 #include <cstdint>
 
@@ -22,6 +23,13 @@ void SearchAvalableReinforcements( const NDb::SMapInfo *pCurMission,
                                    CReinforcementTypes *pMissionReinf,
                                    CReinforcementTypes *pChapterReinf,
                                    int nPlayer );
+
+namespace NObjectivePresentation
+{
+	bool ResolvePlaces( const NDb::SMissionObjective *pObjective,
+	                    const std::vector<CPtr<CMapObj>> *pObjects,
+	                    std::vector<CVec3> *pPlaces );
+}
 
 // BEGIN new scenario tracker
 
@@ -304,6 +312,8 @@ public:
 	int GetMissionRecommendedReinfCalls() const override;
 	bool IsOnlyRecommendedReinfCalls() const override;
 	void ClearMissionScriptVars() override;
+	bool SaveReplayStartState( CMemoryStream *pStream ) override;
+	bool LoadReplayStartState( CMemoryStream *pStream ) override;
 	// mission statistics
 	int GetNPlayers() const override;
 	int GetPlayerSide( int nPlayer ) const override;
@@ -543,6 +553,16 @@ class CScenarioTrackerMultiplayer : public IScenarioTracker
 	SPlayerColor playerColorNeutral;
 	NTimer::STime timeMissionStart = {};
 	CArray2D<int> reinfCallsByType;
+	// Zero means no script result, including when loading older saves.
+	int nScriptResult = 0;
+	int nMultiplayerDifficulty = 0;
+	bool bSpawnStartingUnits = true;
+	bool bAddReinfsWithTimer = true;
+	bool bBaseReinforcementBonuses = true;
+	bool bValidatePlayerReinforcements = true;
+	bool bDisableReinforcementOverride = false;
+	int nOnBaseCaptureReinfPointsGain = 1;
+	int nOnBaseLostReinfPointsLoss = -1;
 
 	ZEND int operator&( IBinSaver &f ) override
 	{
@@ -566,14 +586,73 @@ class CScenarioTrackerMultiplayer : public IScenarioTracker
 		f.Add( 20, &playerColorNeutral );
 		f.Add( 21, &timeMissionStart );
 		f.Add( 22, &reinfCallsByType );
+		f.Add( 23, &nScriptResult );
+		f.Add( 24, &nMultiplayerDifficulty );
+		// Older saved trackers always spawned starting armies, including when this object is reused.
+		if ( f.IsReading() && !f.HasChunk( 25 ) )
+		{
+			bSpawnStartingUnits = true;
+		}
+		else
+		{
+			f.Add( 25, &bSpawnStartingUnits );
+		}
+		// Older saved missions used timed call income, even when reusing a tracker with it disabled.
+		if ( f.IsReading() && !f.HasChunk( 26 ) )
+		{
+			bAddReinfsWithTimer = true;
+		}
+		else
+		{
+			f.Add( 26, &bAddReinfsWithTimer );
+		}
+		// Missing chunks restore the classic bonuses, including when reusing a tracker.
+		if ( f.IsReading() && !f.HasChunk( 27 ) )
+		{
+			nOnBaseCaptureReinfPointsGain = 1;
+		}
+		else
+		{
+			f.Add( 27, &nOnBaseCaptureReinfPointsGain );
+		}
+		if ( f.IsReading() && !f.HasChunk( 28 ) )
+		{
+			nOnBaseLostReinfPointsLoss = -1;
+		}
+		else
+		{
+			f.Add( 28, &nOnBaseLostReinfPointsLoss );
+		}
+		SerializeObjectives( f );
+		// Missing in older saves: retain their nation/tech reinforcement substitution policy.
+		f.Add( 32, &bDisableReinforcementOverride );
+		if ( f.IsReading() && !f.HasChunk( 33 ) )
+		{
+			// Old saves consulted the profile for every capture. Resolve that legacy setting once on load.
+			bBaseReinforcementBonuses = NGlobal::GetVar( "multiplayer_flag_calls_bonus", 0 ) == 1;
+			bValidatePlayerReinforcements = false;
+		}
+		else
+		{
+			f.Add( 33, &bBaseReinforcementBonuses );
+			f.Add( 34, &bValidatePlayerReinforcements );
+		}
 		return 0;
 	}
 
 	int nLocalPlayer = {};
 	bool bMissionWon = {}; // special serialization
 	int nSecondsToReinf = {};
+	// Objective visibility and map-object bindings belong to each client's presentation.
+	std::vector<EMissionObjectiveState> objectives;
+	std::vector<int> knownObjectives;
+	det_map<int, std::vector<CPtr<CMapObj>>> objectivesObjects;
 
 private:
+	void ResetObjectives();
+	void SerializeObjectives( IBinSaver &f );
+	bool IsValidObjective( int nID ) const;
+
 	void OnSerialize( IBinSaver &f )
 	{
 		if ( !f.IsChecksum() )
@@ -584,6 +663,7 @@ private:
 	}
 
 	void CalculateScore( const int nPlayer );
+	bool IsMapControlledPlayer( int nPlayer ) const;
 	bool AddReinfExp( float *pExp, const int nPlayer, NDb::EReinforcementType eReinfType );
 	// returns true on levelup, returns rest of exp
 
@@ -599,6 +679,97 @@ public:
 	void SetGameType( EGameType _eType ) override
 	{
 		eType = _eType;
+	}
+
+	void SetScriptOutcome( int nWinningSide ) override
+	{
+		// First result wins, so repeated or conflicting Lua callbacks are harmless.
+		if ( IsCooperative() && nScriptResult == 0 && nWinningSide >= 0 && nWinningSide <= 1 )
+		{
+			nScriptResult = nWinningSide + 1;
+		}
+	}
+
+	int GetScriptOutcome() const override
+	{
+		return nScriptResult - 1;
+	}
+
+	void SetMultiplayerDifficulty( int nDifficulty ) override
+	{
+		nMultiplayerDifficulty = nDifficulty;
+	}
+
+	void SetSpawnStartingUnits( bool bSpawn ) override
+	{
+		bSpawnStartingUnits = bSpawn;
+	}
+
+	bool GetSpawnStartingUnits() const override
+	{
+		return bSpawnStartingUnits;
+	}
+
+	void SetAddReinfsWithTimer( bool bAdd ) override
+	{
+		bAddReinfsWithTimer = bAdd;
+	}
+
+	bool GetAddReinfsWithTimer() const override
+	{
+		return bAddReinfsWithTimer;
+	}
+
+	void SetBaseReinforcementBonuses( bool bEnabled ) override
+	{
+		bBaseReinforcementBonuses = bEnabled;
+	}
+
+	bool GetBaseReinforcementBonuses() const override
+	{
+		return bBaseReinforcementBonuses;
+	}
+
+	void SetValidatePlayerReinforcements( bool bValidate ) override
+	{
+		bValidatePlayerReinforcements = bValidate;
+	}
+
+	bool GetValidatePlayerReinforcements() const override
+	{
+		return IsMultiplayer() && bValidatePlayerReinforcements;
+	}
+
+	void SetDisableReinforcementOverride( bool bDisable ) override;
+
+	bool GetDisableReinforcementOverride() const override
+	{
+		return bDisableReinforcementOverride;
+	}
+
+	void SetOnBaseCaptureReinfPointsGain( int nPoints ) override
+	{
+		nOnBaseCaptureReinfPointsGain = nPoints;
+	}
+
+	int GetOnBaseCaptureReinfPointsGain() const override
+	{
+		return nOnBaseCaptureReinfPointsGain;
+	}
+
+	void SetOnBaseLostReinfPointsLoss( int nPoints ) override
+	{
+		nOnBaseLostReinfPointsLoss = nPoints;
+	}
+
+	int GetOnBaseLostReinfPointsLoss() const override
+	{
+		return nOnBaseLostReinfPointsLoss;
+	}
+
+	int GetDifficultyLevel() const override
+	{
+		return nMultiplayerDifficulty;
 	}
 
 	// reinforcements
@@ -628,37 +799,19 @@ public:
 
 	// objectives
 	// Задания, про которые игрок уже знает
-	int GetKnownObjectiveCount() const override
-	{
-		return 0;
-	}
+	int GetKnownObjectiveCount() const override;
 
 	// Возвращает ID задания
-	int GetKnownObjectiveID( const int nIndex ) override
-	{
-		return -1;
-	}
+	int GetKnownObjectiveID( const int nIndex ) override;
 
-	int GetObjectiveCount() const override
-	{
-		return 0;
-	}
+	int GetObjectiveCount() const override;
 	enum EMissionObjectiveState GetObjectiveState( const int nID ) const override;
 
 	// Задание, впервые изменившее состояние из EMOS_WAITING попадает в конец списка известных
-	void SetObjectiveState( const int nID, const EMissionObjectiveState eState ) override {}
-
-	bool GetObjectivePlaces( int nID, std::vector<CVec3> *pPlaces ) const override
-	{
-		return false;
-	}
-
-	void SetObjectiveObjects( int nID, const std::vector<CMapObj *> &objects ) override {}
-
-	bool IsDynamicObjective( int nID ) const override
-	{
-		return false;
-	}
+	void SetObjectiveState( const int nID, const EMissionObjectiveState eState ) override;
+	bool GetObjectivePlaces( int nID, std::vector<CVec3> *pPlaces ) const override;
+	void SetObjectiveObjects( int nID, const std::vector<CMapObj *> &objects ) override;
+	bool IsDynamicObjective( int nID ) const override;
 
 	// mission
 	void MissionStart( const NDb::SMapInfo *pMission, const int _nTechLevel = -1 ) override;
@@ -820,12 +973,13 @@ public:
 
 	const float GetEnemyDifficultyRCallsModifier() override
 	{
-		return 0;
+		return IsCooperative() ? 1.0f : 0.0f;
 	}
 
 	const float GetEnemyDifficultyRTimeModifier() override
 	{
-		return 0;
+		// COOP difficulty is a script parameter, so authored bot cooldowns are unchanged.
+		return IsCooperative() ? 1.0f : 0.0f;
 	}
 
 	const NDb::SPlayerRank *GetPlayerRank() const override
